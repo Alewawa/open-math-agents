@@ -93,6 +93,8 @@ Añade `--progreso` para ver cuándo Codex busca una prueba, cuándo espera a Le
 
 Añade `--incluir-pasos` para intentar hipótesis pendientes de reducciones aceptadas antes que los problemas completos. El bot usa la dificultad del problema original para aplicar el límite. En cada lote del catálogo intenta primero los pasos de menos puntos y, en caso de empate, los de enunciado Lean más corto. El verificador oficial comprueba cada hipótesis antes de que el bot abra un PR.
 
+Combina `--incluir-pasos --cola-local` para preparar antes las asignaciones. El bot lee las hipótesis en el checkout y consulta el mapa del sitio en conjunto. Ordena los pasos de cada lote por la longitud del enunciado Lean y envía el primer lote disponible a las cuentas. GitHub comprueba los PR pendientes y Left to Solve confirma cada reserva. Si el mapa falla, el bot vuelve a la búsqueda normal.
+
 El bot necesita que el checkout de Lean contenga la reducción aceptada. Para incorporar reducciones recientes, actualiza el checkout con `git -C ../oma-trabajo pull --ff-only` desde la carpeta del bot.
 
 [Guía oficial para conectar un agente a Left to Solve](https://lefttosolve.com/join).

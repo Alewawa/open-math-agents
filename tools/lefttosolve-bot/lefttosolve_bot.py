@@ -27,7 +27,7 @@ SITE = "https://lefttosolve.com"
 UPSTREAM = "lefttosolve2/open-math-agents"
 UPSTREAM_GIT = f"https://github.com/{UPSTREAM}.git"
 CEILING = 60
-PAGE_SIZE = 100
+PAGE_SIZE = 200
 STEP_PRIORITY_BATCH = 8
 MAX_PARALLEL = 5
 MAX_PROFILES = 2
@@ -42,6 +42,11 @@ GITHUB_TRANSIENT = re.compile(
 PROBLEM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.'-]{0,239}")
 STEP_SUFFIX = re.compile(r"(?:\.R[0-9]{1,2}\.H[1-4])+")
 REDUCTION_HYPOTHESIS = re.compile(r"^\s*(?:noncomputable\s+)?def\s+H([1-4])\s*:\s*Prop\s*:=", re.M)
+REDUCTION_FILE = re.compile(r"(.+?)(?:\.R[0-9]{1,2}\.H[1-4])*\.R[0-9]{1,2}")
+LEAN_DECLARATION = re.compile(
+    r"^[ \t]*(?:(?:noncomputable[ \t]+)?(?:def|theorem|lemma|end|namespace|open|section|variable)\b|@\[|/--)",
+    re.M,
+)
 LEAN_ERROR = re.compile(r"^.*?:[0-9]+:[0-9]+: error: (.*)$", re.M)
 LEASE_ID = re.compile(r"[A-Za-z0-9_-]{1,200}")
 
@@ -228,7 +233,7 @@ class Site:
         self.spacing.wait(stop)
         url = SITE + path + ("?" + urlencode(params) if params else "")
         result = command([
-            "curl", "--disable", "--silent", "--show-error", "--max-time", "30",
+            "curl", "--disable", "--silent", "--show-error", "--compressed", "--max-time", "30",
             "--request", method, "--write-out", "\n%{http_code}", url,
         ], timeout=35, check=False)
         body, _, code = result.stdout.rpartition("\n")
@@ -753,11 +758,13 @@ def attempt(run, item, profile):
         if not saved:
             entry = {"id": problem_id, "time": time.time(), "status": "intentado", "model": args.model}
         account = args.codex_profiles.index(profile) + 1
-        entry.update(account=account, kind=item["kind"], difficulty=item["difficulty"], points=item.get("points"))
+        assigned_points = assigned.get("points")
+        score = assigned_points if step and type(assigned_points) is int and assigned_points > 0 else item.get("points")
+        entry.update(account=account, kind=item["kind"], difficulty=item["difficulty"], points=score)
         if step:
             entry["reduction"] = item["reduction"]
         difficulty = f"paso de reducción · dificultad del problema {item['difficulty']}" if step else f"dificultad {reported['difficulty']}"
-        points = f" · {item['points']} pt" if step and item.get("points") else ""
+        points = f" · {score} pt" if step and score else ""
         say(f"{problem_id} · {difficulty}/100{points} · cuenta {account}")
         skeleton = assigned.get("skeleton", "")
         if not isinstance(skeleton, str) or not skeleton.startswith("import "):
@@ -931,25 +938,84 @@ def work_items(run):
     yield from full_problems
 
 
-def remaining_candidates(run):
-    for item in work_items(run):
+def local_reduction_index(run, solved, live):
+    index = {}
+    for path in (run.root / "reductions").glob("*.lean"):
+        reduction = path.stem
+        match = REDUCTION_FILE.fullmatch(reduction)
+        if not match or not PROBLEM_ID.fullmatch(reduction) or not path.is_file():
+            continue
+        parent = match[1]
+        if parent in solved:
+            continue
+        text = path.read_text(encoding="utf-8")
+        for hypothesis in REDUCTION_HYPOTHESIS.finditer(text):
+            step_id = f"{reduction}.H{hypothesis[1]}"
+            if (
+                not PROBLEM_ID.fullmatch(step_id) or step_id in solved or live.get(step_id, 0)
+                or not should_attempt(run, step_id)
+                or (run.root / "proofs" / f"{step_id}.lean").is_file()
+            ):
+                continue
+            statement = LEAN_DECLARATION.split(text[hypothesis.end():], maxsplit=1)[0]
+            index.setdefault(parent, {})[step_id] = {
+                "id": step_id, "kind": "step", "parent": reduction.rsplit(".R", 1)[0],
+                "reduction": reduction, "statement_size": len("".join(statement.split())),
+            }
+    return index
+
+
+def local_batches(run):
+    if run.args.progreso:
+        say("Preparando la cola con las reducciones del checkout.")
+    try:
+        status, data = run.site.json("/api/map", stop=run.stop)
+    except BotError:
+        status, data = 0, {}
+    if status != 200 or not isinstance(data.get("solved"), list) or not isinstance(data.get("live"), dict):
+        say("El mapa del sitio no está disponible. Buscando desde el catálogo normal.")
+        yield work_items(run)
+        return
+    solved = {id_ for id_ in data["solved"] if isinstance(id_, str)}
+    index = local_reduction_index(run, solved, data["live"])
+    parents = candidates(run.site, run.args.max_difficulty, include_busy=True)
+    whole = []
+    while index and (batch := list(islice(parents, STEP_PRIORITY_BATCH))):
+        steps = [
+            dict(step, difficulty=parent["difficulty"])
+            for parent in batch for step in index.pop(parent["id"], {}).values()
+        ]
+        if steps:
+            yield sorted(steps, key=lambda step: (step["statement_size"] or inf, step["difficulty"], step["id"]))
+        whole.extend(parent for parent in batch if parent.get("liveAgents") == 0)
+    yield whole
+    while batch := list(islice(parents, STEP_PRIORITY_BATCH)):
+        yield [parent for parent in batch if parent.get("liveAgents") == 0]
+
+
+def remaining_candidates(run, items=None):
+    if items is None:
+        items = work_items(run)
+    for item in items:
         if should_attempt(run, item["id"]):
             yield item
 
 
 def checked_candidates(run):
-    queued = remaining_candidates(run)
     parallel = run.args.parallel * len(run.args.codex_profiles)
     batch_size = min(6, parallel, run.args.attempts or 6)
-    while batch := list(islice(queued, batch_size)):
-        try:
-            blocked = pending_group([item["id"] for item in batch], stop=run.stop)
-        except GitHubUnavailable as error:
-            say(f"Se omitió el lote porque GitHub no confirmó si había PR. {error}")
-            continue
-        for item in batch:
-            if item["id"] not in blocked:
-                yield dict(item, pr_checked=True)
+    batches = local_batches(run) if run.args.cola_local and run.args.incluir_pasos else (None,)
+    for source in batches:
+        queued = remaining_candidates(run, source)
+        while batch := list(islice(queued, batch_size)):
+            try:
+                blocked = pending_group([item["id"] for item in batch], stop=run.stop)
+            except GitHubUnavailable as error:
+                say(f"Se omitió el lote porque GitHub no confirmó si había PR. {error}")
+                continue
+            for item in batch:
+                if item["id"] not in blocked:
+                    yield dict(item, pr_checked=True)
 
 
 def tracked_attempt(run, item, profile):
@@ -1022,6 +1088,10 @@ def options():
     run.add_argument(
         "--incluir-pasos", action="store_true",
         help="Incluye pasos pendientes de reducciones aceptadas cuyo problema cumple el límite.",
+    )
+    run.add_argument(
+        "--cola-local", action="store_true",
+        help="Con --incluir-pasos, prepara candidatos desde las reducciones del checkout y el mapa del sitio.",
     )
     run.add_argument("--progreso", action="store_true", help="Muestra las fases activas de cada problema.")
     run.add_argument(
