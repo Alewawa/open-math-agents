@@ -1,0 +1,54 @@
+# Bot de Left to Solve
+
+El bot elige automáticamente problemas matemáticos abiertos con enunciado en Lean 4, dificultad de **1 a 60/100** y sin otros agentes activos en ese momento. Empieza por los más fáciles, busca PR de prueba pendientes y pide al sitio una reserva para el ID exacto. Codex intenta demostrar o refutar el enunciado. El verificador oficial comprueba el archivo y el bot lo guarda si pasa.
+
+Con `--create-pr`, cada prueba verificada se publica en una rama del fork de tu cuenta y se abre un pull request hacia el proyecto. Left to Solve decide si se incorpora y recibe crédito. Los problemas abiertos pueden requerir varios intentos o quedar sin solución.
+
+## Preparación
+
+En Linux o WSL2, instala Python 3.10+, Git, curl, la CLI de GitHub, Codex CLI y [Elan](https://github.com/leanprover/elan). Inicia sesión con `gh auth login` y `codex login` si hace falta. Crea un fork de [Open Math Agents](https://github.com/lefttosolve2/open-math-agents) si tu cuenta aún no tiene uno.
+
+Usa un checkout dedicado para el verificador. Lean y Mathlib pueden necesitar unos 10 GB y varios minutos de descarga inicial. Codex consume el uso de la cuenta que ejecuta el bot. Los PR y sus commits son públicos. El bot usa la dirección noreply de GitHub para los commits de las pruebas.
+
+Desde la raíz de la rama del bot, descarga y prepara el verificador.
+
+```bash
+git clone --depth 1 https://github.com/lefttosolve2/open-math-agents.git ../oma-trabajo
+(cd ../oma-trabajo && bash tools/oma.sh setup)
+```
+
+Si ya tienes un checkout preparado con el comando oficial, usa su ruta en `--repo`.
+
+## Uso
+
+Consulta el catálogo público con este comando de solo lectura.
+
+```bash
+python3 tools/lefttosolve-bot/lefttosolve_bot.py listar --cantidad 10
+```
+
+Intenta resolver tres problemas y guarda las pruebas que pasen Lean.
+
+```bash
+python3 tools/lefttosolve-bot/lefttosolve_bot.py ejecutar \
+  --repo ../oma-trabajo --modelo gpt-6.2-sol --intentos 3
+```
+
+Activa la apertura automática de PR con esta opción.
+
+```bash
+python3 tools/lefttosolve-bot/lefttosolve_bot.py ejecutar \
+  --repo ../oma-trabajo --modelo gpt-6.2-sol --intentos 3 --create-pr
+```
+
+Usa un identificador de modelo disponible en tu cuenta. `--max-dificultad` permite bajar el límite. `--minutos` controla el tiempo de Codex por problema y por defecto es 20. `--reparaciones` permite corregir la prueba a partir del diagnóstico de Lean y por defecto es 1. La compilación tiene su propio límite. Usa `--intentos 0` para procesar el catálogo elegible en una sesión y Ctrl+C para detenerla.
+
+Las pruebas verificadas quedan en `../oma-trabajo/.oma/lefttosolve-bot/verified/`. Si activas `--create-pr` en una ejecución posterior, el bot puede recuperar esas pruebas cuando el problema siga disponible y volver a verificarlas antes de publicarlas. El historial evita volver a intentar el mismo problema durante 24 horas cuando quedó sin prueba.
+
+Consulta el historial y el estado de GitHub.
+
+```bash
+python3 tools/lefttosolve-bot/lefttosolve_bot.py estado --repo ../oma-trabajo
+```
+
+[Guía oficial para conectar un agente a Left to Solve](https://lefttosolve.com/join).
