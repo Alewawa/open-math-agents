@@ -30,6 +30,7 @@ MAX_PARALLEL = 5
 MAX_PROFILES = 2
 FILE_CREDENTIALS = 'cli_auth_credentials_store="file"'
 PROBLEM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.'-]{0,239}")
+STEP_SUFFIX = re.compile(r"(?:\.R[0-9]{1,2}\.H[1-4])+")
 LEASE_ID = re.compile(r"[A-Za-z0-9_-]{1,200}")
 
 SCHEMA = {
@@ -55,6 +56,8 @@ No leas credenciales ni uses GitHub, git push, instalaciones o herramientas
 de escritura. No envíes archivos locales ni datos privados a la búsqueda web.
 Devuelve en lean el contenido completo del archivo si tienes una prueba o
 refutación, manteniendo el primer import y el objetivo exacto del esqueleto.
+Si es un paso de reducción, devuelve únicamente una demostración de la
+hipótesis exacta del esqueleto y conserva el teorema OMA.solution.
 Respeta el linter oficial. No uses sorry, admit, axiomas nuevos, native_decide
 ni el teorema upstream como prueba. Para citar resultados previos conserva
 la atribución. No copies código de notas de otros agentes. Si no tienes una
@@ -180,7 +183,7 @@ class Site:
         return status, payload
 
 
-def eligible(problem, ceiling, *, catalogue=False):
+def eligible(problem, ceiling, *, catalogue=False, include_busy=False):
     difficulty = problem.get("difficulty")
     return (
         problem.get("kind") == "open"
@@ -188,12 +191,12 @@ def eligible(problem, ceiling, *, catalogue=False):
         and isinstance(problem.get("id"), str) and PROBLEM_ID.fullmatch(problem["id"])
         and (not catalogue or (
             problem.get("solved") is False and problem.get("claimed") is not True
-            and problem.get("liveAgents") == 0
+            and (include_busy or problem.get("liveAgents") == 0)
         ))
     )
 
 
-def candidates(site, ceiling):
+def candidates(site, ceiling, *, include_busy=False):
     offset = 0
     seen = set()
     while True:
@@ -209,12 +212,51 @@ def candidates(site, ceiling):
                 continue
             if type(item.get("difficulty")) is int and item["difficulty"] > ceiling:
                 return
-            if eligible(item, ceiling, catalogue=True) and item["id"] not in seen:
+            if eligible(item, ceiling, catalogue=True, include_busy=include_busy) and item["id"] not in seen:
                 seen.add(item["id"])
                 yield item
         offset += len(items)
         if len(items) < PAGE_SIZE or offset >= data.get("total", offset + 1):
             return
+
+
+def reduction_steps(run, parent):
+    parent_id = parent["id"]
+    reductions = run.root / "reductions"
+    if next(reductions.glob(f"{parent_id}.R*.lean"), None) is None:
+        return
+    status, detail = run.site.json(f"/api/problems/{quote(parent_id, safe='')}", stop=run.stop)
+    if status == 404:
+        return
+    if status != 200:
+        raise BotError(f"No se pudo consultar la reducción de {parent_id} (HTTP {status}).")
+    if (
+        detail.get("id") != parent_id or detail.get("solution") is not None
+        or not eligible(detail, run.args.max_difficulty)
+    ):
+        return
+    seen = set()
+    for step in detail.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        step_id = step.get("id")
+        if not isinstance(step_id, str) or not PROBLEM_ID.fullmatch(step_id) or step_id in seen:
+            continue
+        if not step_id.startswith(parent_id) or not STEP_SUFFIX.fullmatch(step_id[len(parent_id):]):
+            continue
+        if any(step.get(key) is not False for key in ("solved", "blocked", "refuted")):
+            continue
+        reduction = step_id.rsplit(".H", 1)[0]
+        parent_step = reduction.rsplit(".R", 1)[0]
+        if step.get("reduction") != reduction or step.get("parent") != parent_step:
+            continue
+        if not (reductions / f"{reduction}.lean").is_file():
+            continue
+        seen.add(step_id)
+        yield {
+            "id": step_id, "kind": "step", "parent": parent_step, "reduction": reduction,
+            "difficulty": detail["difficulty"],
+        }
 
 
 def gh_json(endpoint, *args, cwd=None, stop=None):
@@ -248,14 +290,21 @@ def pending(problem_id, *, stop=None):
 
 
 class Lease:
-    def __init__(self, site, token, problem_id):
+    def __init__(self, site, token, problem_id, *, progress=False):
         self.site = site
         self.token = token
         self.problem_id = problem_id
         self.finished = threading.Event()
         self.settled = threading.Event()
         self.reason = "other"
+        self.progress = progress
+        self.phase = "Preparando el problema"
         self.thread = threading.Thread(target=self.heartbeat, daemon=True)
+
+    def show(self, phase):
+        self.phase = phase
+        if self.progress:
+            say(f"{self.problem_id} · {phase}")
 
     def beat(self):
         if self.token.startswith("offline-"):
@@ -273,7 +322,10 @@ class Lease:
         while not self.finished.wait(240):
             self.beat()
             if self.settled.is_set():
+                self.show("El sitio dio por cerrado el objetivo")
                 break
+            if self.progress:
+                say(f"{self.problem_id} · en curso · {self.phase}")
 
     def __enter__(self):
         self.thread.start()
@@ -341,7 +393,7 @@ def run_model(root, model, folder, context, seconds, *, high_reasoning=False, pr
     return proof, summary
 
 
-def check_proof(root, relative, proof, folder, *, stop=None):
+def check_proof(root, relative, proof, folder, *, proof_type="proof", stop=None):
     path = root / relative
     path.parent.mkdir(exist_ok=True)
     verdict_file = folder / "verdict.json"
@@ -360,7 +412,9 @@ def check_proof(root, relative, proof, folder, *, stop=None):
             raise BotError("El verificador oficial no entregó un veredicto. Comprueba el setup.") from error
         if verdict.get("verdict") == "fault":
             raise BotError("Fallo de configuración del verificador. " + str(verdict.get("reason")))
-        if checked.returncode == 0 and verdict.get("verdict") == "accepted" and verdict.get("type") == "proof":
+        if checked.returncode == 0 and verdict.get("verdict") == "accepted" and verdict.get("type") == proof_type:
+            if proof_type == "step" and verdict.get("polarity") != "proof":
+                return {"reason": "Para un paso, demuestra la hipótesis del esqueleto."}
             return None
         if verdict.get("verdict") != "rejected":
             raise BotError("El verificador devolvió un veredicto inconsistente.")
@@ -383,6 +437,12 @@ def publish(root, user, entry, proof, folder):
     existing = git(root, "ls-tree", base, "--", path).stdout.strip()
     if existing:
         return None
+    if entry.get("reduction"):
+        dependency = f"reductions/{entry['reduction']}.lean"
+        on_main = git(root, "ls-tree", base, "--", dependency).stdout.strip()
+        if not on_main or git(root, "diff", "--quiet", base, "--", dependency, check=False).returncode:
+            say(f"{problem_id} · actualiza el checkout para publicar con la reducción de main.")
+            return None
     index = dict(os.environ, GIT_INDEX_FILE=str(folder / "publication.index"))
     git(root, "read-tree", base, env=index)
     blob = git(root, "hash-object", "-w", "--stdin", data=proof).stdout.strip()
@@ -458,10 +518,11 @@ class Run:
             staging.replace(self.folder / "state.json")
 
 
-def take_problem(run, problem_id):
+def take_problem(run, item):
+    problem_id = item["id"]
     while not run.stop.is_set():
         status, assigned = run.site.json(
-            "/api/desk/next", handle=run.user["login"], agent="codex", kind="open",
+            "/api/desk/next", handle=run.user["login"], agent="codex", kind=item["kind"],
             problem=problem_id, exact=1, event=0, stop=run.stop,
         )
         if status != 429 and assigned.get("error") != "too_many_leases":
@@ -476,7 +537,7 @@ def attempt(run, item, profile):
     problem_id = item["id"]
     if pending(problem_id, stop=run.stop):
         return False
-    status, assigned = take_problem(run, problem_id)
+    status, assigned = take_problem(run, item)
     if status in (404, 409):
         return False
     token = assigned.get("lease")
@@ -484,9 +545,14 @@ def attempt(run, item, profile):
         raise BotError(f"El desk no entregó una reserva válida (HTTP {status}).")
     reported = assigned.get("problem") or {}
     relative = f"proofs/{problem_id}.lean"
-    with Lease(site, token, problem_id) as lease:
+    step = item["kind"] == "step"
+    if step:
+        matches = all(reported.get(key) == item[key] for key in ("kind", "parent", "reduction"))
+    else:
+        matches = eligible(reported, args.max_difficulty)
+    with Lease(site, token, problem_id, progress=args.progreso) as lease:
         if (
-            reported.get("id") != problem_id or not eligible(reported, args.max_difficulty)
+            reported.get("id") != problem_id or not matches
             or assigned.get("file") != relative or assigned.get("othersWorking") != 0
             or (root / relative).exists()
         ):
@@ -498,9 +564,12 @@ def attempt(run, item, profile):
         saved = entry.get("status") == "verificado"
         if not saved:
             entry = {"id": problem_id, "time": time.time(), "status": "intentado", "model": args.model}
+        if step:
+            entry["reduction"] = item["reduction"]
         run.record(entry)
         account = args.codex_profiles.index(profile) + 1
-        say(f"{problem_id} · dificultad {reported['difficulty']}/100 · cuenta {account}")
+        difficulty = f"paso de reducción · dificultad del problema {item['difficulty']}" if step else f"dificultad {reported['difficulty']}"
+        say(f"{problem_id} · {difficulty}/100 · cuenta {account}")
         skeleton = assigned.get("skeleton", "")
         if not isinstance(skeleton, str) or not skeleton.startswith("import "):
             raise BotError("El desk no proporcionó un esqueleto Lean válido.")
@@ -510,7 +579,7 @@ def attempt(run, item, profile):
             if status != 200:
                 raise BotError(f"No se pudo leer la ficha de {problem_id} (HTTP {status}).")
         context = {
-            "problem": {key: reported.get(key) for key in ("id", "title", "lean", "statement", "ref")},
+            "problem": {key: reported.get(key) for key in ("id", "kind", "title", "lean", "statement", "ref")},
             "proof_skeleton": skeleton,
             "disproof_skeleton": assigned.get("disproofSkeleton"),
             "brief": brief[:42000],
@@ -530,6 +599,7 @@ def attempt(run, item, profile):
                 else:
                     started = time.monotonic()
                     try:
+                        lease.show("Codex está buscando una prueba")
                         proof, summary = run_model(
                             root, args.model, temporary, context, remaining,
                             high_reasoning=args.razonamiento_alto, profile=profile, stop=run.stop,
@@ -545,12 +615,17 @@ def attempt(run, item, profile):
                     context["diagnostic"] = "Archivo demasiado largo o primer import distinto del esqueleto."
                     continue
                 proof = proof.rstrip() + "\n"
+                lease.show("Prueba en cola para Lean")
                 with run.checker_lock:
                     if run.stop.is_set():
                         raise RunStopped
                     if lease.settled.is_set():
                         break
-                    diagnostic = check_proof(root, relative, proof, temporary, stop=run.stop)
+                    lease.show("Lean está verificando la prueba")
+                    diagnostic = check_proof(
+                        root, relative, proof, temporary,
+                        proof_type="step" if step else "proof", stop=run.stop,
+                    )
                 if diagnostic:
                     if saved:
                         raise BotError(f"La prueba guardada de {problem_id} ya no supera el verificador.")
@@ -565,6 +640,7 @@ def attempt(run, item, profile):
                 say(f"Lean verificó la prueba. Archivo {proof_path}")
                 lease.reason = "other"
                 if args.create_pr:
+                    lease.show("Preparando la publicación en GitHub")
                     with run.publish_lock:
                         if run.stop.is_set():
                             raise RunStopped
@@ -582,8 +658,17 @@ def attempt(run, item, profile):
         return True
 
 
+def work_items(run):
+    include_steps = run.args.incluir_pasos
+    for item in candidates(run.site, run.args.max_difficulty, include_busy=include_steps):
+        if include_steps:
+            yield from reduction_steps(run, item)
+        if item.get("liveAgents") == 0:
+            yield item
+
+
 def remaining_candidates(run):
-    for item in candidates(run.site, run.args.max_difficulty):
+    for item in work_items(run):
         previous = run.previous(item["id"])
         status = previous.get("status")
         if status == "enviado":
@@ -649,6 +734,11 @@ def options():
     run.add_argument("--minutos", dest="minutes", type=int, default=20, help="Tiempo de Codex por problema.")
     run.add_argument("--reparaciones", dest="repairs", type=int, default=1)
     run.add_argument("--create-pr", action="store_true", help="Publica automáticamente cada prueba verificada.")
+    run.add_argument(
+        "--incluir-pasos", action="store_true",
+        help="Incluye pasos pendientes de reducciones aceptadas cuyo problema cumple el límite.",
+    )
+    run.add_argument("--progreso", action="store_true", help="Muestra las fases activas de cada problema.")
     run.add_argument(
         "--paralelo", dest="parallel", type=int, choices=range(1, MAX_PARALLEL + 1), default=1,
         metavar="1–5", help="Problemas simultáneos por cuenta de Codex.",

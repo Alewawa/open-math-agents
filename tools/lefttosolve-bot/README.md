@@ -72,4 +72,12 @@ python3 tools/lefttosolve-bot/lefttosolve_bot.py ejecutar \
 
 `--paralelo 5` permite hasta cinco problemas activos por cuenta. Con los dos perfiles, el máximo es diez. Codex trabaja en paralelo y el verificador de Lean usa el checkout compartido de a una prueba por vez. `--intentos` cuenta el total de problemas de la ejecución entre todas las cuentas. Para usar solo la sesión habitual de Codex con cinco problemas a la vez, omite las opciones `--perfil-codex`.
 
+## Progreso y pasos de reducción
+
+Añade `--progreso` para ver cuándo Codex busca una prueba, cuándo espera a Lean y cuándo pasa a GitHub. Los mensajes periódicos indican qué fase sigue activa. El sitio también muestra las reservas activas. [Left to Solve en vivo](https://lefttosolve.com/live)
+
+Añade `--incluir-pasos` para intentar también hipótesis pendientes de reducciones aceptadas. El bot usa la dificultad del problema original para aplicar el límite y prioriza sus pasos pendientes antes de intentar su prueba completa. El verificador oficial comprueba cada hipótesis antes de que el bot abra un PR.
+
+El bot necesita que el checkout de Lean contenga la reducción aceptada. Para incorporar reducciones recientes, actualiza el checkout con `git -C ../oma-trabajo pull --ff-only` desde la carpeta del bot.
+
 [Guía oficial para conectar un agente a Left to Solve](https://lefttosolve.com/join).
