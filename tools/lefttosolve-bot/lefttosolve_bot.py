@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from itertools import islice
+from math import inf
 from pathlib import Path
 import re
 import signal
@@ -25,6 +26,7 @@ UPSTREAM = "lefttosolve2/open-math-agents"
 UPSTREAM_GIT = f"https://github.com/{UPSTREAM}.git"
 CEILING = 60
 PAGE_SIZE = 100
+STEP_PRIORITY_BATCH = 20
 COOLDOWN = 24 * 3600
 MAX_PARALLEL = 5
 MAX_PROFILES = 2
@@ -269,9 +271,14 @@ def reduction_steps(run, parent):
         if not (reductions / f"{reduction}.lean").is_file():
             continue
         seen.add(step_id)
+        points = step.get("points")
+        statement = step.get("statement")
+        size = len("".join(statement.split())) if isinstance(statement, str) else 0
         yield {
             "id": step_id, "kind": "step", "parent": parent_step, "reduction": reduction,
             "difficulty": detail["difficulty"],
+            "points": points if type(points) is int and points > 0 else None,
+            "statement_size": size or None,
         }
 
 
@@ -616,7 +623,8 @@ def attempt(run, item, profile):
         run.record(entry)
         account = args.codex_profiles.index(profile) + 1
         difficulty = f"paso de reducción · dificultad del problema {item['difficulty']}" if step else f"dificultad {reported['difficulty']}"
-        say(f"{problem_id} · {difficulty}/100 · cuenta {account}")
+        points = f" · {item['points']} pt" if step and item.get("points") else ""
+        say(f"{problem_id} · {difficulty}/100{points} · cuenta {account}")
         skeleton = assigned.get("skeleton", "")
         if not isinstance(skeleton, str) or not skeleton.startswith("import "):
             raise BotError("El desk no proporcionó un esqueleto Lean válido.")
@@ -740,11 +748,22 @@ def attempt(run, item, profile):
 
 def work_items(run):
     include_steps = run.args.incluir_pasos
-    for item in candidates(run.site, run.args.max_difficulty, include_busy=include_steps):
-        if include_steps:
-            yield from reduction_steps(run, item)
-        if item.get("liveAgents") == 0:
-            yield item
+    parents = candidates(run.site, run.args.max_difficulty, include_busy=include_steps)
+    if not include_steps:
+        yield from parents
+        return
+
+    if run.args.progreso:
+        say("Buscando pasos pendientes y ordenándolos por tamaño.")
+    full_problems = []
+    while batch := list(islice(parents, STEP_PRIORITY_BATCH)):
+        steps = [step for parent in batch for step in reduction_steps(run, parent)]
+        steps.sort(key=lambda step: (
+            step["points"] or inf, step["statement_size"] or inf, step["difficulty"], step["id"],
+        ))
+        yield from steps
+        full_problems.extend(parent for parent in batch if parent.get("liveAgents") == 0)
+    yield from full_problems
 
 
 def remaining_candidates(run):
