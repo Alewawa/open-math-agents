@@ -417,7 +417,7 @@ def codex_environment(profile):
     return env
 
 
-def run_model(root, model, folder, context, seconds, *, high_reasoning=False, profile=None, stop=None):
+def run_model(root, model, folder, context, seconds, *, high_reasoning=False, fast=False, profile=None, stop=None):
     schema = folder / "schema.json"
     schema.write_text(json.dumps(SCHEMA), encoding="utf-8")
     response = folder / "response.json"
@@ -428,6 +428,8 @@ def run_model(root, model, folder, context, seconds, *, high_reasoning=False, pr
     ]
     if high_reasoning:
         codex.extend(["-c", 'model_reasoning_effort="high"'])
+    if fast:
+        codex.extend(["-c", 'service_tier="fast"', "-c", "features.fast_mode=true"])
     if profile is not None:
         codex.extend(["-c", FILE_CREDENTIALS])
     codex.extend([
@@ -679,7 +681,8 @@ def attempt(run, item, profile):
                         lease.show("Codex está buscando una prueba")
                         proof, summary, publication = run_model(
                             root, args.model, temporary, context, remaining,
-                            high_reasoning=args.razonamiento_alto, profile=profile, stop=run.stop,
+                            high_reasoning=args.razonamiento_alto, fast=args.modo_rapido,
+                            profile=profile, stop=run.stop,
                         )
                     except CommandTimeout:
                         reason = "Se agotó el tiempo de Codex."
@@ -814,6 +817,8 @@ def run_workers(run):
     active = {}
     attempted = 0
     say(f"Capacidad: {run.args.parallel} problema(s) por cuenta · {len(slots)} en total.")
+    if run.args.modo_rapido:
+        say("Modo rápido solicitado para las sesiones de Codex.")
     with ThreadPoolExecutor(max_workers=len(slots)) as pool:
         try:
             while slots or active:
@@ -855,6 +860,7 @@ def options():
     run = sub.add_parser("ejecutar", help="Reserva, intenta y verifica pruebas.")
     run.add_argument("--modelo", dest="model", required=True)
     run.add_argument("--razonamiento-alto", action="store_true", help="Usa el nivel alto de razonamiento de Codex.")
+    run.add_argument("--modo-rapido", action="store_true", help="Solicita el servicio Fast de Codex.")
     run.add_argument("--intentos", dest="attempts", type=int, default=1, help="0 para continuar hasta agotar el catálogo.")
     run.add_argument("--minutos", dest="minutes", type=int, default=20, help="Tiempo de Codex por problema.")
     run.add_argument("--reparaciones", dest="repairs", type=int, default=1)

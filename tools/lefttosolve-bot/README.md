@@ -43,6 +43,8 @@ python3 tools/lefttosolve-bot/lefttosolve_bot.py ejecutar \
 
 Usa un identificador de modelo disponible en tu cuenta. `--max-dificultad` permite bajar el límite. `--minutos` controla el tiempo de Codex por problema y por defecto es 20. `--reparaciones` permite corregir la prueba a partir del diagnóstico de Lean y por defecto es 1. La compilación tiene su propio límite. Usa `--intentos 0` para procesar el catálogo elegible en una sesión y Ctrl+C para detenerla.
 
+`--modo-rapido` solicita el servicio Fast para cada cuenta de Codex y se puede combinar con `--razonamiento-alto`. Consulta las tarifas de uso de tu modelo. [Precios de Fast](https://learn.chatgpt.com/docs/pricing?codex-pricing-speed=fast)
+
 Las pruebas verificadas quedan en `../oma-trabajo/.oma/lefttosolve-bot/verified/`. Si activas `--create-pr` en una ejecución posterior, el bot puede recuperar esas pruebas cuando el problema siga disponible y volver a verificarlas antes de publicarlas. El historial evita volver a intentar el mismo problema durante 24 horas cuando quedó sin prueba.
 
 Consulta el historial, los motivos registrados para cada intento y el estado de GitHub.
