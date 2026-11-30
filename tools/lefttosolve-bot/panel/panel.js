@@ -158,20 +158,21 @@ function renderHistory() {
 
 function render(data) {
   const active = data.active;
+  const solving = active.filter(item => !item.publishing);
   const activeIds = new Set(active.map(item => item.id));
   history = data.history.filter(item => !activeIds.has(item.id)).sort(
     (a, b) => (b.updated_at || b.time || 0) - (a.updated_at || a.time || 0),
   );
   const session = [data.model, data.high ? "Razonamiento alto" : "", data.fast ? "Modo rápido" : ""].filter(Boolean);
   elements["session-info"].textContent = session.join(" · ") || "Esperando datos de la ejecución local.";
-  elements["active-count"].textContent = active.length;
+  elements["active-count"].textContent = solving.length;
   elements["capacity-note"].textContent = data.capacity ? "De " + data.capacity + " objetivos simultáneos" : "Objetivos simultáneos";
   elements["verified-count"].textContent = data.history.filter(item => ["verificado", "enviado"].includes(item.status)).length;
   elements["submitted-count"].textContent = data.history.filter(item => item.status === "enviado").length;
   elements["skipped-count"].textContent = data.history.filter(item => item.status === "omitido").length;
   elements["account-note"].textContent = data.accounts
     ? Array.from({ length: data.accounts }, (_, index) =>
-        "Cuenta " + (index + 1) + " · " + active.filter(item => item.account === index + 1).length,
+        "Cuenta " + (index + 1) + " · " + solving.filter(item => item.account === index + 1).length,
       ).join("  /  ")
     : "";
   renderActive(active, data.running);

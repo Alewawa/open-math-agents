@@ -44,26 +44,28 @@ class Activity:
             self.save()
 
     @contextmanager
-    def track(self, item, account):
+    def track(self, item, account, *, publishing=False):
         active = self.data.get("active")
         if active is None:
             yield
             return
         problem_id = item["id"]
         now = time.time()
+        record = {
+            "id": problem_id, "kind": item["kind"], "difficulty": item["difficulty"],
+            "points": item.get("points"), "account": account, "time": now,
+            "phase": "Comprobando PR pendientes", "phase_time": now, "publishing": publishing,
+        }
         with self.lock:
-            active[problem_id] = {
-                "id": problem_id, "kind": item["kind"], "difficulty": item["difficulty"],
-                "points": item.get("points"), "account": account, "time": now,
-                "phase": "Comprobando PR pendientes", "phase_time": now,
-            }
+            active[problem_id] = record
             self.save()
         try:
             yield
         finally:
             with self.lock:
-                active.pop(problem_id)
-                self.save()
+                if active.get(problem_id) is record:
+                    active.pop(problem_id)
+                    self.save()
 
     def phase(self, problem_id, phase):
         with self.lock:

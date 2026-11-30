@@ -95,6 +95,8 @@ python3 tools/lefttosolve-bot/lefttosolve_bot.py ejecutar \
 
 Este modo permite diez objetivos simultáneos por cuenta. El verificador compartido procesa una prueba a la vez. Para trabajar únicamente en local, omite `--create-pr`.
 
+El bot prepara los siguientes objetivos en segundo plano. Con la reserva tardía, el envío también se hace en segundo plano y el agente pasa a otro problema al terminar la verificación. Cada envío conserva su comprobación de PR pendientes y su reserva exacta. `--progreso` muestra el tiempo de cada ronda de Codex, la espera y el tiempo de Lean, y el tiempo de envío. Durante un intento, Lean comprueba cada candidato distinto una sola vez.
+
 Las rondas completadas guardan sus notas, candidatos y diagnósticos de Lean en `../oma-trabajo/.oma/lefttosolve-bot/avances/<id>/`. Si una sesión se interrumpe con un candidato guardado pendiente de revisión, la siguiente sesión lo comprueba en Lean. Las rondas posteriores reciben un resumen de las vías ya probadas. Usa `--reintentar-con-avances` para volver a incluir objetivos que se cerraron sin una prueba, además de los borradores que ya se reanudan por defecto.
 
 ## Progreso y pasos de reducción
@@ -109,7 +111,7 @@ Abre [localhost:8765](http://localhost:8765) en el navegador de Windows. El pane
 
 Añade `--progreso` para ver cuándo Codex busca una prueba, cuándo espera a Lean y cuándo pasa a GitHub. Los mensajes periódicos indican qué fase sigue activa. El sitio también muestra las reservas activas. [Left to Solve en vivo](https://lefttosolve.com/live)
 
-Añade `--incluir-pasos` para intentar hipótesis pendientes de reducciones aceptadas antes que los problemas completos. El bot usa la dificultad del problema original para aplicar el límite. En cada lote del catálogo intenta primero los pasos de menos puntos y, en caso de empate, los de enunciado Lean más corto. El verificador oficial comprueba cada hipótesis antes de que el bot abra un PR.
+Añade `--incluir-pasos` para incluir hipótesis pendientes de reducciones aceptadas. El bot usa la dificultad del problema original para aplicar el límite. Cada lote ofrece primero los pasos de menos puntos y, en caso de empate, los de enunciado Lean más corto. Después ofrece los problemas completos disponibles del mismo lote. El verificador oficial comprueba cada hipótesis antes de que el bot abra un PR.
 
 Combina `--incluir-pasos --cola-local` para preparar antes las asignaciones. El bot lee las hipótesis en el checkout y consulta el mapa del sitio en conjunto. Ordena los pasos de cada lote por la longitud del enunciado Lean y envía el primer lote disponible a las cuentas. GitHub comprueba los PR pendientes y Left to Solve confirma cada reserva. Si el mapa falla, el bot vuelve a la búsqueda normal.
 

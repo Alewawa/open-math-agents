@@ -344,7 +344,7 @@ def reduction_steps(run, parent):
     else:
         return
     try:
-        status, detail = run.site.json(f"/api/problems/{quote(parent_id, safe='')}", stop=run.stop)
+        status, detail = run.site.json(f"/api/problems/{quote(parent_id, safe='')}", stop=run.discovery_stop)
     except SiteUnavailable as error:
         say(f"{parent_id} · reducciones aplazadas. {error}")
         return
@@ -739,6 +739,8 @@ class Run:
     checker_lock: threading.Lock = field(default_factory=threading.Lock)
     publish_lock: threading.Lock = field(default_factory=threading.Lock)
     stop: threading.Event = field(default_factory=threading.Event)
+    discovery_stop: threading.Event = field(default_factory=threading.Event, init=False)
+    publisher: ThreadPoolExecutor | None = field(default=None, init=False)
     activity: Activity = field(init=False)
 
     def __post_init__(self):
@@ -963,6 +965,29 @@ def submit_verified(run, item, entry, proof, folder, signature, lease=None):
                 say(f"{problem_id} · {entry['reason']} Prueba guardada.")
 
 
+def publish_from_disk(run, item, entry, signature, digest):
+    if run.stop.is_set():
+        return
+    problem_id = item["id"]
+    started = time.monotonic()
+    with run.activity.track(item, entry["account"], publishing=True):
+        try:
+            proof = (run.folder / "verified" / f"{problem_id}.lean").read_text(encoding="utf-8")
+            if hashlib.sha256(proof.encode()).hexdigest() != digest:
+                raise BotError("El archivo verificado cambió mientras esperaba el envío.")
+            with tempfile.TemporaryDirectory(prefix="publish-", dir=run.folder) as directory:
+                submit_verified(run, item, entry, proof, Path(directory), signature)
+        except RunStopped:
+            return
+        except Exception as error:
+            entry["reason"] = f"Publicación pendiente. {short_message(error)}"
+            run.record(entry)
+            say(f"{problem_id} · {entry['reason']} Prueba guardada.")
+        finally:
+            if run.args.progreso:
+                say(f"{problem_id} · etapa de envío {time.monotonic() - started:.1f} s")
+
+
 def attempt(run, item, profile):
     args, site, root, folder = run.args, run.site, run.root, run.folder
     problem_id = item["id"]
@@ -1068,7 +1093,7 @@ def attempt(run, item, profile):
             progress.show("Avances de rondas anteriores recuperados")
         remaining = args.minutes * 60
         reason = ""
-        checked_proof = None
+        checked_proofs = set()
         with tempfile.TemporaryDirectory(prefix="attempt-", dir=folder) as temporary:
             temporary = Path(temporary)
             for attempt_number in range(1 if saved else args.repairs + 1):
@@ -1110,7 +1135,10 @@ def attempt(run, item, profile):
                         progress.reason = "out_of_time"
                         break
                     finally:
-                        remaining -= time.monotonic() - started
+                        elapsed = time.monotonic() - started
+                        remaining -= elapsed
+                        if args.progreso:
+                            say(f"{problem_id} · ronda de Codex {elapsed:.1f} s")
                     checkpoint = folder / "avances" / problem_id / f"{time.time_ns()}.json"
                     round_record = {
                         "target": signature, "model": args.model, "proof": proof, "summary": summary,
@@ -1138,7 +1166,7 @@ def attempt(run, item, profile):
                 if not proof.strip():
                     reason = reason or "Codex terminó sin entregar una prueba completa."
                     context["previous_attempt"] = summary.strip()[:1200]
-                    if attempt_number and not (checked_proof and entry.get("draft")):
+                    if attempt_number and not (checked_proofs and entry.get("draft")):
                         break
                     continue
                 if len(proof.encode()) > 200_000 or proof.splitlines()[0] != skeleton.splitlines()[0]:
@@ -1152,11 +1180,12 @@ def attempt(run, item, profile):
                     progress.reason = "does_not_elaborate"
                     continue
                 proof = proof.rstrip() + "\n"
-                if proof == checked_proof:
+                if proof in checked_proofs:
                     if checkpoint:
                         save_progress(checkpoint, dict(round_record, verdict="repetido"))
                     break
                 progress.show("Prueba en cola para Lean")
+                queued_at = time.monotonic()
                 with run.checker_lock:
                     if run.stop.is_set():
                         raise RunStopped
@@ -1164,11 +1193,17 @@ def attempt(run, item, profile):
                         reason = "Left to Solve dio por cerrado el objetivo."
                         break
                     progress.show("Lean está verificando la prueba")
+                    checking_at = time.monotonic()
                     diagnostic = check_proof(
                         root, relative, proof, temporary,
                         proof_type="step" if step else "proof", stop=run.stop,
                     )
-                checked_proof = proof
+                if args.progreso:
+                    progress.show(
+                        f"Lean terminó · espera {checking_at - queued_at:.1f} s · "
+                        f"verificación {time.monotonic() - checking_at:.1f} s"
+                    )
+                checked_proofs.add(proof)
                 if diagnostic:
                     if checkpoint:
                         save_progress(checkpoint, dict(round_record, verdict="rechazado", diagnostic=diagnostic))
@@ -1202,10 +1237,16 @@ def attempt(run, item, profile):
                 say(f"Lean verificó la prueba. Archivo {proof_path}")
                 progress.reason = "other"
                 if args.create_pr:
-                    submit_verified(
-                        run, item, entry, proof, temporary, signature,
-                        lease=None if late_reservation else progress,
-                    )
+                    if late_reservation and run.publisher is not None:
+                        run.publisher.submit(
+                            publish_from_disk, run, item, entry.copy(), signature,
+                            hashlib.sha256(proof.encode()).hexdigest(),
+                        )
+                    else:
+                        submit_verified(
+                            run, item, entry, proof, temporary, signature,
+                            lease=None if late_reservation else progress,
+                        )
                 return True
         if entry.get("draft"):
             reason += " Borrador guardado para reintentar la única meta pendiente."
@@ -1220,22 +1261,20 @@ def attempt(run, item, profile):
 
 def work_items(run):
     include_steps = run.args.incluir_pasos
-    parents = candidates(run.site, run.args.max_difficulty, include_busy=include_steps, stop=run.stop)
+    parents = candidates(run.site, run.args.max_difficulty, include_busy=include_steps, stop=run.discovery_stop)
     if not include_steps:
         yield from parents
         return
 
     if run.args.progreso:
         say("Buscando pasos pendientes y ordenándolos por tamaño.")
-    full_problems = []
     while batch := list(islice(parents, STEP_PRIORITY_BATCH)):
         steps = [step for parent in batch for step in reduction_steps(run, parent)]
         steps.sort(key=lambda step: (
             step["points"] or inf, step["statement_size"] or inf, step["difficulty"], step["id"],
         ))
         yield from steps
-        full_problems.extend(parent for parent in batch if parent.get("liveAgents") == 0)
-    yield from full_problems
+        yield from (parent for parent in batch if parent.get("liveAgents") == 0)
 
 
 def local_reduction_index(run, solved, live):
@@ -1269,7 +1308,7 @@ def local_batches(run):
     if run.args.progreso:
         say("Preparando la cola con las reducciones del checkout.")
     try:
-        status, data = run.site.json("/api/map", stop=run.stop)
+        status, data = run.site.json("/api/map", stop=run.discovery_stop)
     except BotError:
         status, data = 0, {}
     if status != 200 or not isinstance(data.get("solved"), list) or not isinstance(data.get("live"), dict):
@@ -1278,18 +1317,14 @@ def local_batches(run):
         return
     solved = {id_ for id_ in data["solved"] if isinstance(id_, str)}
     index = local_reduction_index(run, solved, data["live"])
-    parents = candidates(run.site, run.args.max_difficulty, include_busy=True, stop=run.stop)
-    whole = []
-    while index and (batch := list(islice(parents, STEP_PRIORITY_BATCH))):
+    parents = candidates(run.site, run.args.max_difficulty, include_busy=True, stop=run.discovery_stop)
+    while batch := list(islice(parents, STEP_PRIORITY_BATCH)):
         steps = [
             dict(step, difficulty=parent["difficulty"])
             for parent in batch for step in index.pop(parent["id"], {}).values()
         ]
         if steps:
             yield sorted(steps, key=lambda step: (step["statement_size"] or inf, step["difficulty"], step["id"]))
-        whole.extend(parent for parent in batch if parent.get("liveAgents") == 0)
-    yield whole
-    while batch := list(islice(parents, STEP_PRIORITY_BATCH)):
         yield [parent for parent in batch if parent.get("liveAgents") == 0]
 
 
@@ -1317,7 +1352,7 @@ def backlog_batches(run):
                     reductions[parent_id] = {item["id"]: item for item in reduction_steps(run, {"id": parent_id})}
                 item = reductions[parent_id].get(problem_id)
             else:
-                status, detail = run.site.json(f"/api/problems/{quote(problem_id, safe='')}", stop=run.stop)
+                status, detail = run.site.json(f"/api/problems/{quote(problem_id, safe='')}", stop=run.discovery_stop)
                 item = detail if (
                     status == 200 and detail.get("id") == problem_id and eligible(detail, run.args.max_difficulty)
                     and detail.get("solution") is None and detail.get("solved") is not True
@@ -1350,7 +1385,7 @@ def checked_candidates(run):
         queued = remaining_candidates(run, source, seen=seen)
         while batch := list(islice(queued, batch_size)):
             try:
-                blocked = pending_group([item["id"] for item in batch], stop=run.stop)
+                blocked = pending_group([item["id"] for item in batch], stop=run.discovery_stop)
             except GitHubUnavailable as error:
                 say(f"Se omitió el lote porque GitHub no confirmó si había PR. {error}")
                 continue
@@ -1368,28 +1403,50 @@ def tracked_attempt(run, item, profile):
 def run_workers(run):
     profiles = run.args.codex_profiles
     slots = deque(profiles * run.args.parallel)
+    capacity = len(slots)
+    limit = run.args.attempts
     failed = set()
     queued = checked_candidates(run)
+    ready = deque()
     active = {}
+    searching = None
+    exhausted = False
     attempted = 0
-    say(f"Capacidad: {run.args.parallel} problema(s) por cuenta · {len(slots)} en total.")
-    if getattr(run.args, "reservar_al_verificar", False):
+    late_reservation = getattr(run.args, "reservar_al_verificar", False)
+    say(f"Capacidad: {run.args.parallel} problema(s) por cuenta · {capacity} en total.")
+    if late_reservation:
         say("Verificación local antes de reservar.")
     if run.args.modo_rapido:
         say("Modo rápido solicitado para las sesiones de Codex.")
-    with ThreadPoolExecutor(max_workers=len(slots)) as pool:
+    with ExitStack() as stack:
+        if late_reservation and run.args.create_pr:
+            run.publisher = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+        finder = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=capacity))
         try:
-            while slots or active:
-                while slots and (not run.args.attempts or attempted + len(active) < run.args.attempts):
-                    item = next(queued, None)
+            while True:
+                if searching is not None and searching.done():
+                    item = searching.result()
+                    searching = None
                     if item is None:
-                        slots.clear()
-                        break
+                        exhausted = True
+                    else:
+                        ready.append(item)
+                while slots and ready and (not limit or attempted + len(active) < limit):
                     profile = slots.popleft()
-                    active[pool.submit(tracked_attempt, run, item, profile)] = profile
-                if not active:
+                    active[pool.submit(tracked_attempt, run, ready.popleft(), profile)] = profile
+                if not active and (not slots or (limit and attempted >= limit) or (exhausted and not ready)):
                     break
-                done, _ = wait(active, return_when=FIRST_COMPLETED)
+                if (
+                    searching is None and not exhausted and len(ready) < capacity
+                    and (not limit or attempted + len(active) + len(ready) < limit)
+                ):
+                    searching = finder.submit(next, queued, None)
+                waiting = set(active)
+                if searching is not None:
+                    waiting.add(searching)
+                done, _ = wait(waiting, return_when=FIRST_COMPLETED)
+                done.discard(searching)
                 for task in done:
                     profile = active.pop(task)
                     try:
@@ -1405,6 +1462,9 @@ def run_workers(run):
         except BaseException:
             run.stop.set()
             raise
+        finally:
+            run.discovery_stop.set()
+    run.publisher = None
     say(f"Problemas intentados en esta ejecución: {attempted}.")
     if failed:
         raise BotError(f"Codex presentó un error en {len(failed)} cuenta(s). Revisa los mensajes anteriores.")
