@@ -80,6 +80,14 @@ python3 tools/lefttosolve-bot/lefttosolve_bot.py ejecutar \
 
 ## Progreso y pasos de reducción
 
+A partir de esta versión, el bot guarda el estado de los problemas en curso automáticamente. Deja `ejecutar` abierto y usa otra terminal de Ubuntu para iniciar el panel desde la carpeta del bot.
+
+```bash
+python3 tools/lefttosolve-bot/lefttosolve_bot.py panel --repo ../oma-trabajo
+```
+
+Abre [localhost:8765](http://localhost:8765) en el navegador de Windows. El panel local muestra la fase, la cuenta y el tiempo de cada problema. También permite buscar en el historial y abrir los PR o las referencias. Ctrl+C en la terminal del panel lo cierra.
+
 Añade `--progreso` para ver cuándo Codex busca una prueba, cuándo espera a Lean y cuándo pasa a GitHub. Los mensajes periódicos indican qué fase sigue activa. El sitio también muestra las reservas activas. [Left to Solve en vivo](https://lefttosolve.com/live)
 
 Añade `--incluir-pasos` para intentar hipótesis pendientes de reducciones aceptadas antes que los problemas completos. El bot usa la dificultad del problema original para aplicar el límite. En cada lote del catálogo intenta primero los pasos de menos puntos y, en caso de empate, los de enunciado Lean más corto. El verificador oficial comprueba cada hipótesis antes de que el bot abra un PR.

@@ -1,0 +1,210 @@
+"use strict";
+
+const elements = Object.fromEntries([
+  "connection", "session-info", "active-count", "capacity-note", "verified-count",
+  "submitted-count", "skipped-count", "account-note", "active-items", "history-items",
+  "search", "status-filter", "history-footer", "history-count", "more",
+].map(id => [id, document.getElementById(id)]));
+
+const outcomes = {
+  enviado: ["PR enviado", "submitted"],
+  verificado: ["Verificado", "verified"],
+  omitido: ["Omitido", "skipped"],
+  intentado: ["Intentado", "neutral"],
+};
+const dateFormat = new Intl.DateTimeFormat("es-PE", { dateStyle: "medium", timeStyle: "short" });
+const pageSize = 30;
+let limit = pageSize;
+let history = [];
+let signature = "";
+
+function element(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function connection(state, label) {
+  const node = elements.connection;
+  node.dataset.state = state;
+  if (node.textContent !== label) node.textContent = label;
+}
+
+function link(url, label, className, host) {
+  try {
+    const parsed = new URL(url);
+    if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password) return null;
+    if (host && parsed.hostname !== host) return null;
+    const node = element("a", className, label);
+    node.href = parsed.href;
+    node.target = "_blank";
+    node.rel = "noopener noreferrer";
+    return node;
+  } catch {
+    return null;
+  }
+}
+
+function problemCell(item) {
+  const cell = element("td", "problem-cell");
+  const url = "https://lefttosolve.com/p/" + encodeURIComponent(item.id);
+  cell.append(link(url, item.id, "problem"));
+  const metadata = [];
+  if (item.kind === "step") metadata.push("Paso de reducción");
+  if (Number.isFinite(item.difficulty)) metadata.push(item.difficulty + "/100");
+  if (Number.isFinite(item.points)) metadata.push(item.points + " pt");
+  if (metadata.length) cell.append(element("span", "meta", metadata.join(" · ")));
+  return cell;
+}
+
+function pill(label, tone) {
+  const node = element("span", "pill", label);
+  node.dataset.tone = tone;
+  return node;
+}
+
+function emptyRow(message, columns) {
+  const row = element("tr");
+  const cell = element("td", "empty-cell", message);
+  cell.colSpan = columns;
+  row.append(cell);
+  return row;
+}
+
+function phaseTone(phase) {
+  if (phase.startsWith("Codex") || phase.startsWith("Lean está")) return "running";
+  if (phase.includes("cola") || phase.startsWith("Esperando")) return "queued";
+  if (phase.includes("GitHub")) return "submitted";
+  return "neutral";
+}
+
+function renderActive(items, running) {
+  if (!items.length) {
+    elements["active-items"].replaceChildren(emptyRow(
+      running ? "El bot está preparando los siguientes objetivos." : "No hay problemas en curso.", 4,
+    ));
+    return;
+  }
+
+  const rows = items.map(item => {
+    const row = element("tr");
+    const phase = element("td", "phase-cell");
+    phase.append(pill(item.phase, phaseTone(item.phase)));
+    const time = element("td", "nowrap");
+    time.dataset.timer = String(item.time);
+    row.append(problemCell(item), phase, element("td", "nowrap", "Cuenta " + item.account), time);
+    return row;
+  });
+  elements["active-items"].replaceChildren(...rows);
+  updateTimers();
+}
+
+function updateTimers() {
+  const now = Date.now() / 1000;
+  for (const node of elements["active-items"].querySelectorAll("[data-timer]")) {
+    const seconds = Math.max(0, Math.floor(now - Number(node.dataset.timer)));
+    const minutes = Math.floor(seconds / 60);
+    node.textContent = minutes ? minutes + " min " + (seconds % 60) + " s" : seconds + " s";
+  }
+}
+
+function detailsFor(item) {
+  const reference = link(item.source, "Fuente publicada");
+  if (!item.reason && !item.summary && !reference) return null;
+  const details = element("details");
+  details.dataset.problem = item.id;
+  const content = element("div", "details-content");
+  if (item.reason) content.append(element("p", "", item.reason));
+  if (item.summary && item.summary !== item.reason) content.append(element("p", "", item.summary));
+  if (reference) content.append(reference);
+  details.append(element("summary", "", "Ver detalle"), content);
+  return details;
+}
+
+function renderHistory() {
+  const query = elements.search.value.trim().toLowerCase();
+  const status = elements["status-filter"].value;
+  const matching = history.filter(item =>
+    (!query || item.id.toLowerCase().includes(query)) && (!status || item.status === status),
+  );
+  const opened = new Set(
+    Array.from(elements["history-items"].querySelectorAll("details[open]"), node => node.dataset.problem),
+  );
+  const rows = matching.slice(0, limit).map(item => {
+    const row = element("tr");
+    const result = element("td");
+    const [label, tone] = outcomes[item.status] || ["Registrado", "neutral"];
+    result.append(pill(label, tone));
+    const pr = link(item.url, "Ver PR en GitHub", "pr-link", "github.com");
+    if (pr) result.append(pr);
+    const details = detailsFor(item);
+    if (details) {
+      details.open = opened.has(item.id);
+      result.append(details);
+    }
+    const timestamp = item.updated_at || item.time;
+    const date = Number.isFinite(timestamp) ? dateFormat.format(timestamp * 1000) : "–";
+    row.append(problemCell(item), result, element("td", "nowrap", date));
+    return row;
+  });
+  elements["history-items"].replaceChildren(...(rows.length ? rows : [
+    emptyRow(history.length ? "No hay resultados para este filtro." : "Los intentos registrados aparecerán aquí.", 3),
+  ]));
+  elements["history-footer"].hidden = matching.length === 0;
+  elements["history-count"].textContent = rows.length + " de " + matching.length;
+  elements.more.hidden = matching.length <= limit;
+}
+
+function render(data) {
+  const active = data.active;
+  const activeIds = new Set(active.map(item => item.id));
+  history = data.history.filter(item => !activeIds.has(item.id)).sort(
+    (a, b) => (b.updated_at || b.time || 0) - (a.updated_at || a.time || 0),
+  );
+  const session = [data.model, data.high ? "Razonamiento alto" : "", data.fast ? "Modo rápido" : ""].filter(Boolean);
+  elements["session-info"].textContent = session.join(" · ") || "Esperando datos de la ejecución local.";
+  elements["active-count"].textContent = active.length;
+  elements["capacity-note"].textContent = data.capacity ? "De " + data.capacity + " objetivos simultáneos" : "Objetivos simultáneos";
+  elements["verified-count"].textContent = data.history.filter(item => ["verificado", "enviado"].includes(item.status)).length;
+  elements["submitted-count"].textContent = data.history.filter(item => item.status === "enviado").length;
+  elements["skipped-count"].textContent = data.history.filter(item => item.status === "omitido").length;
+  elements["account-note"].textContent = data.accounts
+    ? Array.from({ length: data.accounts }, (_, index) =>
+        "Cuenta " + (index + 1) + " · " + active.filter(item => item.account === index + 1).length,
+      ).join("  /  ")
+    : "";
+  renderActive(active, data.running);
+  renderHistory();
+}
+
+async function refresh() {
+  try {
+    const response = await fetch("/api/estado", { cache: "no-store", signal: AbortSignal.timeout(6000) });
+    if (!response.ok) throw new Error("Estado no disponible");
+    const data = await response.json();
+    connection(data.running ? "running" : "idle", data.status || "Esperando al bot");
+    const next = JSON.stringify(data);
+    if (next !== signature) {
+      render(data);
+      signature = next;
+    }
+  } catch {
+    connection("error", "Reconectando al panel");
+  } finally {
+    window.setTimeout(refresh, 3000);
+  }
+}
+
+for (const key of ["search", "status-filter"]) {
+  elements[key].addEventListener(key === "search" ? "input" : "change", () => {
+    limit = pageSize;
+    renderHistory();
+  });
+}
+elements.more.addEventListener("click", () => {
+  limit += pageSize;
+  renderHistory();
+});
+window.setInterval(updateTimers, 1000);
+refresh();

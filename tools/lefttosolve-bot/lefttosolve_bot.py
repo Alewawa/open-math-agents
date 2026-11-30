@@ -21,6 +21,8 @@ import threading
 import time
 from urllib.parse import quote, urlencode, urlsplit
 
+from lefttosolve_panel import Activity, serve_panel
+
 SITE = "https://lefttosolve.com"
 UPSTREAM = "lefttosolve2/open-math-agents"
 UPSTREAM_GIT = f"https://github.com/{UPSTREAM}.git"
@@ -349,7 +351,7 @@ def pending(problem_id, *, stop=None):
 
 
 class Lease:
-    def __init__(self, site, token, problem_id, *, progress=False):
+    def __init__(self, site, token, problem_id, *, progress=False, activity=None):
         self.site = site
         self.token = token
         self.problem_id = problem_id
@@ -357,11 +359,14 @@ class Lease:
         self.settled = threading.Event()
         self.reason = "other"
         self.progress = progress
+        self.activity = activity
         self.phase = "Preparando el problema"
         self.thread = threading.Thread(target=self.heartbeat, daemon=True)
 
     def show(self, phase):
         self.phase = phase
+        if self.activity is not None:
+            self.activity.phase(self.problem_id, phase)
         if self.progress:
             say(f"{self.problem_id} · {phase}")
 
@@ -572,6 +577,10 @@ class Run:
     checker_lock: threading.Lock = field(default_factory=threading.Lock)
     publish_lock: threading.Lock = field(default_factory=threading.Lock)
     stop: threading.Event = field(default_factory=threading.Event)
+    activity: Activity = field(init=False)
+
+    def __post_init__(self):
+        self.activity = Activity(self.folder)
 
     def previous(self, problem_id):
         with self.state_lock:
@@ -579,7 +588,7 @@ class Run:
 
     def record(self, entry):
         with self.state_lock:
-            self.journal[entry["id"]] = entry.copy()
+            self.journal[entry["id"]] = dict(entry, updated_at=time.time())
             staging = self.folder / "state.tmp"
             staging.write_text(
                 json.dumps(self.journal, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
@@ -596,6 +605,7 @@ def take_problem(run, item):
         )
         if status != 429 and assigned.get("error") != "too_many_leases":
             return status, assigned
+        run.activity.phase(problem_id, "Esperando una reserva")
         say(f"{problem_id} · el sitio limitó las reservas. Reintento en un minuto.")
         run.stop.wait(60)
     raise RunStopped
@@ -610,6 +620,7 @@ def attempt(run, item, profile):
     except GitHubUnavailable as error:
         say(f"{problem_id} · intento omitido porque GitHub no confirmó si había un PR. {error}")
         return False
+    run.activity.phase(problem_id, "Reservando en Left to Solve")
     status, assigned = take_problem(run, item)
     if status in (404, 409):
         return False
@@ -623,7 +634,7 @@ def attempt(run, item, profile):
         matches = all(reported.get(key) == item[key] for key in ("kind", "parent", "reduction"))
     else:
         matches = eligible(reported, args.max_difficulty)
-    with Lease(site, token, problem_id, progress=args.progreso) as lease:
+    with Lease(site, token, problem_id, progress=args.progreso, activity=run.activity) as lease:
         if (
             reported.get("id") != problem_id or not matches
             or assigned.get("file") != relative or assigned.get("othersWorking") != 0
@@ -637,10 +648,11 @@ def attempt(run, item, profile):
         saved = entry.get("status") == "verificado"
         if not saved:
             entry = {"id": problem_id, "time": time.time(), "status": "intentado", "model": args.model}
+        account = args.codex_profiles.index(profile) + 1
+        entry.update(account=account, kind=item["kind"], difficulty=item["difficulty"], points=item.get("points"))
         if step:
             entry["reduction"] = item["reduction"]
         run.record(entry)
-        account = args.codex_profiles.index(profile) + 1
         difficulty = f"paso de reducción · dificultad del problema {item['difficulty']}" if step else f"dificultad {reported['difficulty']}"
         points = f" · {item['points']} pt" if step and item.get("points") else ""
         say(f"{problem_id} · {difficulty}/100{points} · cuenta {account}")
@@ -649,6 +661,7 @@ def attempt(run, item, profile):
             raise BotError("El desk no proporcionó un esqueleto Lean válido.")
         brief = ""
         if not saved:
+            run.activity.phase(problem_id, "Consultando la ficha")
             status, brief = site.request(f"/p/{quote(problem_id, safe='')}/agent.txt", stop=run.stop)
             if status != 200:
                 raise BotError(f"No se pudo leer la ficha de {problem_id} (HTTP {status}).")
@@ -809,6 +822,12 @@ def remaining_candidates(run):
         yield item
 
 
+def tracked_attempt(run, item, profile):
+    account = run.args.codex_profiles.index(profile) + 1
+    with run.activity.track(item, account):
+        return attempt(run, item, profile)
+
+
 def run_workers(run):
     profiles = run.args.codex_profiles
     slots = deque(profiles * run.args.parallel)
@@ -828,7 +847,7 @@ def run_workers(run):
                         slots.clear()
                         break
                     profile = slots.popleft()
-                    active[pool.submit(attempt, run, item, profile)] = profile
+                    active[pool.submit(tracked_attempt, run, item, profile)] = profile
                 if not active:
                     break
                 done, _ = wait(active, return_when=FIRST_COMPLETED)
@@ -858,6 +877,8 @@ def options():
     listing = sub.add_parser("listar", help="Consulta pública de solo lectura.")
     listing.add_argument("--cantidad", type=int, default=10)
     run = sub.add_parser("ejecutar", help="Reserva, intenta y verifica pruebas.")
+    panel = sub.add_parser("panel", help="Abre el monitor local del bot.")
+    panel.add_argument("--puerto", dest="port", type=int, default=8765, help="Puerto local del panel (8765).")
     run.add_argument("--modelo", dest="model", required=True)
     run.add_argument("--razonamiento-alto", action="store_true", help="Usa el nivel alto de razonamiento de Codex.")
     run.add_argument("--modo-rapido", action="store_true", help="Solicita el servicio Fast de Codex.")
@@ -878,13 +899,15 @@ def options():
         "--perfil-codex", dest="codex_profiles", type=Path, action="append", metavar="RUTA",
         help="Carpeta de una sesión de Codex. Puedes indicar hasta dos perfiles.",
     )
-    for action in (run, sub.add_parser("estado", help="Consulta el historial y el estado de los PR.")):
+    for action in (run, panel, sub.add_parser("estado", help="Consulta el historial y el estado de los PR.")):
         action.add_argument("--repo", type=Path, default=Path.cwd(), help="Checkout de Open Math Agents con Lean preparado.")
     for action in (listing, run):
         action.add_argument("--max-dificultad", dest="max_difficulty", type=int, default=60, choices=range(1, CEILING + 1), metavar="1–60")
     args = parser.parse_args()
     if args.action == "listar" and args.cantidad < 1:
         parser.error("--cantidad debe ser positiva.")
+    if args.action == "panel" and not 1 <= args.port <= 65535:
+        parser.error("--puerto debe estar entre 1 y 65535.")
     if args.action == "ejecutar" and (
         args.attempts < 0 or args.minutes < 1 or args.repairs < 0
         or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", args.model)
@@ -907,6 +930,14 @@ def main():
         return
     root = args.repo.resolve()
     folder = root / ".oma" / "lefttosolve-bot"
+    if args.action == "panel":
+        if not root.is_dir():
+            raise BotError("Indica la carpeta del checkout del bot con --repo.")
+        try:
+            serve_panel(folder, args.port)
+        except KeyboardInterrupt:
+            say("Panel cerrado.")
+        return
     if args.action == "ejecutar":
         if not (root / "tools" / "check.sh").is_file() or not (root / ".oma" / "formal-conjectures" / "lean-toolchain").is_file():
             raise BotError("Pasa un checkout preparado con tools/oma.sh setup mediante --repo.")
@@ -947,7 +978,9 @@ def main():
                 )
                 if status.returncode:
                     raise BotError(f"Inicia sesión en Codex para la cuenta {account} ({profile}).")
-        run_workers(Run(args, site, root, user, folder, journal))
+        run = Run(args, site, root, user, folder, journal)
+        with run.activity.session(args):
+            run_workers(run)
 
 
 if __name__ == "__main__":

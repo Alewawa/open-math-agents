@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Seguimiento local de los problemas, pruebas de Lean y PR del bot de Left to Solve.">
+  <title>Monitor del bot · Left to Solve</title>
+  <link rel="stylesheet" href="/panel.css">
+  <script src="/panel.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="shell header-inner">
+      <div class="brand">
+        <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span>Left to Solve</span>
+      </div>
+      <span class="connection" id="connection" data-state="loading" role="status">Conectando</span>
+    </div>
+  </header>
+
+  <main class="shell">
+    <section class="overview" aria-labelledby="page-title">
+      <div class="intro">
+        <h1 id="page-title">Monitor del bot</h1>
+        <p id="session-info">Esperando datos de la ejecución local.</p>
+      </div>
+      <dl class="metrics">
+        <div class="metric metric-accent">
+          <dt>En curso</dt>
+          <dd id="active-count">–</dd>
+          <dd class="metric-note" id="capacity-note">Capacidad de la ejecución</dd>
+        </div>
+        <div class="metric">
+          <dt>Pruebas verificadas</dt>
+          <dd id="verified-count">–</dd>
+          <dd class="metric-note">Aceptadas por Lean localmente</dd>
+        </div>
+        <div class="metric">
+          <dt>PR enviados</dt>
+          <dd id="submitted-count">–</dd>
+          <dd class="metric-note">Publicados en GitHub</dd>
+        </div>
+        <div class="metric">
+          <dt>Objetivos omitidos</dt>
+          <dd id="skipped-count">–</dd>
+          <dd class="metric-note">Con una referencia publicada</dd>
+        </div>
+      </dl>
+    </section>
+
+    <section class="board" aria-labelledby="active-title">
+      <div class="section-heading">
+        <h2 id="active-title">Problemas en curso</h2>
+        <span class="section-note" id="account-note"></span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th scope="col">Problema</th><th scope="col">Fase</th><th scope="col">Cuenta</th><th scope="col">En curso desde</th></tr>
+          </thead>
+          <tbody id="active-items"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="board" aria-labelledby="history-title">
+      <div class="section-heading history-heading">
+        <h2 id="history-title">Historial</h2>
+        <div class="filters">
+          <label class="field">
+            <span>Buscar</span>
+            <input type="search" id="search" placeholder="ID del problema" autocomplete="off">
+          </label>
+          <label class="field">
+            <span>Resultado</span>
+            <span class="select-wrap">
+              <select id="status-filter">
+                <option value="">Todos</option>
+                <option value="enviado">PR enviado</option>
+                <option value="verificado">Verificado</option>
+                <option value="omitido">Omitido</option>
+                <option value="intentado">Intentado</option>
+              </select>
+            </span>
+          </label>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th scope="col">Problema</th><th scope="col">Resultado</th><th scope="col">Actualizado</th></tr>
+          </thead>
+          <tbody id="history-items"></tbody>
+        </table>
+      </div>
+      <div class="history-footer" id="history-footer" hidden>
+        <span id="history-count"></span>
+        <button type="button" id="more">Mostrar más</button>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
