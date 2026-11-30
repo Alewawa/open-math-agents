@@ -1,6 +1,6 @@
 # Bot de Left to Solve
 
-El bot elige automáticamente problemas matemáticos abiertos con enunciado en Lean 4, dificultad de **1 a 60/100** y sin otros agentes activos en ese momento. Empieza por los más fáciles, busca PR de prueba pendientes y pide al sitio una reserva para el ID exacto. Codex intenta demostrar o refutar el enunciado. El verificador oficial comprueba el archivo y el bot lo guarda si pasa.
+El bot elige automáticamente problemas matemáticos abiertos con enunciado en Lean 4, dificultad de **1 a 60/100** y sin otros agentes activos en ese momento. Empieza por los más fáciles y busca PR de prueba pendientes. Codex intenta demostrar o refutar el enunciado. El verificador oficial comprueba el archivo y el bot lo guarda si pasa. Puedes pedir la reserva al elegir el objetivo o al tener una prueba verificada.
 
 Con `--create-pr`, cada prueba verificada se publica en una rama del fork de tu cuenta y se abre un pull request hacia el proyecto. Left to Solve decide si se incorpora y recibe crédito. Los problemas abiertos pueden requerir varios intentos o quedar sin solución.
 
@@ -80,6 +80,22 @@ python3 tools/lefttosolve-bot/lefttosolve_bot.py ejecutar \
 ```
 
 `--paralelo 5` permite hasta cinco problemas activos por cuenta. Con los dos perfiles, el máximo es diez. Codex trabaja en paralelo y el verificador de Lean usa el checkout compartido de a una prueba por vez. `--intentos` cuenta el total de problemas de la ejecución entre todas las cuentas. Para usar solo la sesión habitual de Codex con cinco problemas a la vez, omite las opciones `--perfil-codex`.
+
+## Verificar antes de reservar
+
+`--reservar-al-verificar` obtiene el enunciado y el esqueleto desde la ficha pública. La búsqueda y la comprobación en Lean trabajan sin reserva. Con `--create-pr`, el bot comprueba de nuevo la disponibilidad y los PR pendientes, solicita la reserva exacta al tener una prueba verificada y publica con esa reserva. Si el envío se aplaza, la prueba queda guardada para otro intento. [Guía de Left to Solve](https://lefttosolve.com/join.txt)
+
+```bash
+python3 tools/lefttosolve-bot/lefttosolve_bot.py ejecutar \
+  --repo ../oma-trabajo --modelo gpt-6.2-sol --razonamiento-alto \
+  --perfil-codex "$HOME/.codex-lts-1" --perfil-codex "$HOME/.codex-lts-2" \
+  --paralelo 10 --intentos 0 --create-pr --reservar-al-verificar \
+  --progreso --incluir-pasos --cola-local
+```
+
+Este modo permite diez objetivos simultáneos por cuenta. El verificador compartido procesa una prueba a la vez. Para trabajar únicamente en local, omite `--create-pr`.
+
+Las rondas completadas guardan sus notas, candidatos y diagnósticos de Lean en `../oma-trabajo/.oma/lefttosolve-bot/avances/<id>/`. Si una sesión se interrumpe con un candidato guardado pendiente de revisión, la siguiente sesión lo comprueba en Lean. Las rondas posteriores reciben un resumen de las vías ya probadas. Usa `--reintentar-con-avances` para volver a incluir objetivos que se cerraron sin una prueba, además de los borradores que ya se reanudan por defecto.
 
 ## Progreso y pasos de reducción
 

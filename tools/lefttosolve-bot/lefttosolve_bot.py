@@ -3,7 +3,7 @@
 import argparse
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 import fcntl
 import hashlib
@@ -30,6 +30,7 @@ CEILING = 60
 PAGE_SIZE = 200
 STEP_PRIORITY_BATCH = 8
 MAX_PARALLEL = 5
+MAX_LOCAL_PARALLEL = 10
 MAX_PROFILES = 2
 FILE_CREDENTIALS = 'cli_auth_credentials_store="file"'
 SITE_RETRY_DELAYS = (3, 10, 25)
@@ -101,8 +102,10 @@ Evita sorry, admit, axiomas nuevos, native_decide y usar el teorema upstream
 como prueba. Atribuye los resultados previos y escribe tu propio código.
 Devuelve un candidato sintácticamente completo para que Lean lo pruebe.
 Usa next_step solo para describir un cambio pequeño al candidato. Resume
-en pocas frases el resultado o bloqueo concreto y deja lean vacío si no
-tienes un candidato."""
+en pocas frases las vías probadas, los lemas útiles y el bloqueo concreto.
+Si no tienes un candidato, deja lean vacío y guarda cualquier fragmento Lean
+útil en summary. Si hay notas de rondas previas, evita repetir sus errores y
+parte de los avances que sigan aplicando."""
 
 
 class BotError(RuntimeError):
@@ -456,18 +459,14 @@ def pending(problem_id, *, stop=None):
     return problem_id in pending_group([problem_id], stop=stop)
 
 
-class Lease:
-    def __init__(self, site, token, problem_id, *, progress=False, activity=None):
-        self.site = site
-        self.token = token
+class ProblemProgress:
+    def __init__(self, problem_id, *, progress=False, activity=None):
         self.problem_id = problem_id
-        self.finished = threading.Event()
         self.settled = threading.Event()
         self.reason = "other"
         self.progress = progress
         self.activity = activity
         self.phase = "Preparando el problema"
-        self.thread = threading.Thread(target=self.heartbeat, daemon=True)
 
     def show(self, phase):
         self.phase = phase
@@ -475,6 +474,15 @@ class Lease:
             self.activity.phase(self.problem_id, phase)
         if self.progress:
             say(f"{self.problem_id} · {phase}")
+
+
+class Lease(ProblemProgress):
+    def __init__(self, site, token, problem_id, *, progress=False, activity=None):
+        super().__init__(problem_id, progress=progress, activity=activity)
+        self.site = site
+        self.token = token
+        self.finished = threading.Event()
+        self.thread = threading.Thread(target=self.heartbeat, daemon=True)
 
     def beat(self):
         if self.token.startswith("offline-"):
@@ -754,15 +762,37 @@ def draft_file(run, problem_id):
     return run.folder / "drafts" / f"{problem_id}.json"
 
 
+def save_progress(path, record):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def previous_rounds(run, problem_id, signature):
+    records = []
+    for path in sorted((run.folder / "avances" / problem_id).glob("*.json"), reverse=True):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(record, dict) and record.get("target") == signature:
+            records.append((path, record))
+    return records
+
+
 def should_attempt(run, problem_id):
     previous = run.previous(problem_id)
     if not previous:
         return True
     if previous.get("status") == "verificado":
         return run.args.create_pr and (run.folder / "verified" / f"{problem_id}.lean").is_file()
-    return (
-        previous.get("status") == "intentado" and bool(previous.get("draft"))
-        and draft_file(run, problem_id).is_file()
+    if previous.get("status") != "intentado":
+        return False
+    return bool(
+        (previous.get("draft") and draft_file(run, problem_id).is_file())
+        or (previous.get("unfinished") and previous.get("advances"))
+        or (getattr(run.args, "reintentar_con_avances", False) and (previous.get("advances") or previous.get("summary")))
     )
 
 
@@ -774,17 +804,14 @@ def save_near_proof(run, entry, proof, diagnostic, next_step, resumed_digest):
     if digest == resumed_digest:
         return
     path = draft_file(run, entry["id"])
-    path.parent.mkdir(exist_ok=True)
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps({
+    save_progress(path, {
         "previous_proof": proof, "diagnostic": diagnostic, "next_step": next_step,
-    }, ensure_ascii=False), encoding="utf-8")
-    temporary.replace(path)
+    })
     entry["draft"] = digest
     run.record(entry)
 
 
-def take_problem(run, item):
+def take_problem(run, item, *, wait_for_capacity=True):
     problem_id = item["id"]
     while not run.stop.is_set():
         status, assigned = run.site.json(
@@ -793,10 +820,147 @@ def take_problem(run, item):
         )
         if status != 429 and assigned.get("error") != "too_many_leases":
             return status, assigned
+        if not wait_for_capacity:
+            return 429, assigned
         run.activity.phase(problem_id, "Esperando una reserva")
         say(f"{problem_id} · el sitio limitó las reservas. Reintento en un minuto.")
         run.stop.wait(60)
     raise RunStopped
+
+
+def assignment_signature(assignment):
+    parts = []
+    for key in ("skeleton", "disproofSkeleton"):
+        text = assignment.get(key)
+        lines = text.splitlines() if isinstance(text, str) else ()
+        parts.append("\n".join(line for line in lines if line.strip() and not line.lstrip().startswith("--")))
+    statement = assignment["problem"].get("lean")
+    parts.append(statement.strip() if isinstance(statement, str) else "")
+    return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()
+
+
+def public_assignment(run, item):
+    problem_id = item["id"]
+    run.activity.phase(problem_id, "Consultando el objetivo público")
+    try:
+        status, detail = run.site.json(
+            f"/api/problems/{quote(problem_id, safe='')}", handle=run.user["login"], stop=run.stop,
+        )
+    except SiteUnavailable as error:
+        say(f"{problem_id} · objetivo aplazado. {error}")
+        return None
+    if status == 404:
+        return None
+    if status != 200:
+        raise BotError(f"No se pudo consultar el objetivo {problem_id} (HTTP {status}).")
+    relative = f"proofs/{problem_id}.lean"
+    if (
+        detail.get("id") != problem_id or detail.get("proofFile") != relative
+        or detail.get("solution") is not None or detail.get("solved") is True
+        or detail.get("liveAgents") != 0 or detail.get("claim") or detail.get("claimed")
+        or (run.root / relative).exists()
+    ):
+        return None
+    if item["kind"] == "step":
+        if (
+            any(detail.get(key) != item[key] for key in ("kind", "parent", "reduction"))
+            or any(detail.get(key) is not False for key in ("solved", "blocked", "refuted"))
+            or type(item.get("difficulty")) is not int or not 1 <= item["difficulty"] <= run.args.max_difficulty
+            or type(detail.get("k")) is not int or not isinstance(detail.get("statement"), str)
+            or not (run.root / "reductions" / f"{item['reduction']}.lean").is_file()
+        ):
+            return None
+        detail = dict(detail, lean=f"def H{detail['k']} : Prop := {detail['statement']}")
+    elif not eligible(detail, run.args.max_difficulty):
+        return None
+    return {
+        "problem": detail, "file": relative, "points": detail.get("points"),
+        "skeleton": detail.get("skeleton"), "disproofSkeleton": detail.get("disproofSkeleton"),
+    }
+
+
+@contextmanager
+def reserve(run, item, *, wait_for_capacity=True):
+    problem_id = item["id"]
+    run.activity.phase(problem_id, "Reservando en Left to Solve")
+    try:
+        status, assigned = take_problem(run, item, wait_for_capacity=wait_for_capacity)
+    except SiteUnavailable as error:
+        say(f"{problem_id} · reserva sin confirmar. {error}")
+        yield None
+        return
+    if status in (404, 409, 429):
+        yield None
+        return
+    token = assigned.get("lease")
+    if status != 200 or not isinstance(token, str) or not LEASE_ID.fullmatch(token):
+        raise BotError(f"El desk no entregó una reserva válida (HTTP {status}).")
+    reported = assigned.get("problem") or {}
+    relative = f"proofs/{problem_id}.lean"
+    step = item["kind"] == "step"
+    if step:
+        matches = all(reported.get(key) == item[key] for key in ("kind", "parent", "reduction"))
+    else:
+        matches = eligible(reported, run.args.max_difficulty)
+    with Lease(run.site, token, problem_id, progress=run.args.progreso, activity=run.activity) as lease:
+        if (
+            reported.get("id") != problem_id or not matches
+            or assigned.get("file") != relative or assigned.get("othersWorking") != 0
+            or (run.root / relative).exists()
+        ):
+            say(f"Se devolvió una reserva que ya no cumple los filtros de {problem_id}.")
+            yield None
+        else:
+            yield assigned, lease
+
+
+def submit_verified(run, item, entry, proof, folder, signature, lease=None):
+    problem_id = item["id"]
+    run.activity.phase(problem_id, "Preparando la publicación en GitHub")
+    with run.publish_lock, ExitStack() as stack:
+        if run.stop.is_set():
+            raise RunStopped
+        try:
+            if pending(problem_id, stop=run.stop):
+                entry["reason"] = "Hay un PR de prueba pendiente para este objetivo."
+                return
+            if lease is None:
+                current = public_assignment(run, item)
+                if current is None:
+                    entry["reason"] = "El objetivo dejó de estar disponible para el envío."
+                    return
+                if assignment_signature(current) != signature:
+                    entry["reason"] = "El objetivo cambió. La prueba se volverá a verificar antes del envío."
+                    return
+                reservation = stack.enter_context(reserve(run, item, wait_for_capacity=False))
+                if reservation is None:
+                    entry["reason"] = "Prueba en cola para publicar cuando haya una reserva disponible."
+                    return
+                assigned, lease = reservation
+                if lease.token.startswith("offline-"):
+                    entry["reason"] = "El sitio está en modo degradado. La prueba quedó en cola para publicar."
+                    return
+                if assignment_signature(assigned) != signature:
+                    entry["reason"] = "El objetivo de la reserva cambió. La prueba se volverá a verificar antes del envío."
+                    return
+            else:
+                lease.beat()
+            if lease.settled.is_set():
+                entry["reason"] = "Left to Solve dio por cerrado el objetivo antes del envío."
+                return
+            url = publish(run.root, run.user, dict(entry, lease=lease.token), proof, folder)
+            if url:
+                lease.reason = "submitted"
+                entry.update(status="enviado", url=url)
+                say(f"PR abierto: {url}")
+        except BotError as error:
+            if not isinstance(error, (GitHubUnavailable, CommandTimeout)) and not GITHUB_TRANSIENT.search(str(error)):
+                raise
+            entry["reason"] = f"Publicación pendiente por un fallo temporal. {short_message(error)}"
+        finally:
+            run.record(entry)
+            if entry.get("reason"):
+                say(f"{problem_id} · {entry['reason']} Prueba guardada.")
 
 
 def attempt(run, item, profile):
@@ -808,49 +972,42 @@ def attempt(run, item, profile):
     except GitHubUnavailable as error:
         say(f"{problem_id} · intento omitido porque GitHub no confirmó si había un PR. {error}")
         return False
-    run.activity.phase(problem_id, "Reservando en Left to Solve")
-    try:
-        status, assigned = take_problem(run, item)
-    except SiteUnavailable as error:
-        say(f"{problem_id} · reserva sin confirmar. Se pasa a otro objetivo. {error}")
-        return False
-    if status in (404, 409):
-        return False
-    token = assigned.get("lease")
-    if status != 200 or not isinstance(token, str) or not LEASE_ID.fullmatch(token):
-        raise BotError(f"El desk no entregó una reserva válida (HTTP {status}).")
-    reported = assigned.get("problem") or {}
-    relative = f"proofs/{problem_id}.lean"
-    step = item["kind"] == "step"
-    if step:
-        matches = all(reported.get(key) == item[key] for key in ("kind", "parent", "reduction"))
-    else:
-        matches = eligible(reported, args.max_difficulty)
-    with Lease(site, token, problem_id, progress=args.progreso, activity=run.activity) as lease:
-        if (
-            reported.get("id") != problem_id or not matches
-            or assigned.get("file") != relative or assigned.get("othersWorking") != 0
-            or (root / relative).exists()
-        ):
-            say(f"Se devolvió una reserva que ya no cumple los filtros de {problem_id}.")
-            return False
+    late_reservation = getattr(args, "reservar_al_verificar", False)
+    with ExitStack() as stack:
+        if late_reservation:
+            assigned = public_assignment(run, item)
+            if assigned is None:
+                return False
+            progress = ProblemProgress(problem_id, progress=args.progreso, activity=run.activity)
+        else:
+            reservation = stack.enter_context(reserve(run, item))
+            if reservation is None:
+                return False
+            assigned, progress = reservation
+        reported = assigned["problem"]
+        relative = assigned["file"]
+        step = item["kind"] == "step"
         if run.stop.is_set():
             raise RunStopped
-        entry = run.previous(problem_id)
-        saved = entry.get("status") == "verificado"
-        resumed_digest = entry.get("draft") if not saved else None
+        previous = run.previous(problem_id)
+        saved = previous.get("status") == "verificado"
+        skeleton = assigned.get("skeleton")
+        if not isinstance(skeleton, str) or not skeleton.startswith("import "):
+            raise BotError(f"El sitio no proporcionó un esqueleto Lean válido para {problem_id}.")
+        signature = assignment_signature(assigned)
+        same_target = previous.get("target") in (None, signature)
+        resumed_digest = previous.get("draft") if not saved and same_target else None
         draft = {}
         if resumed_digest:
             try:
                 draft = json.loads(draft_file(run, problem_id).read_text(encoding="utf-8"))
             except (FileNotFoundError, ValueError):
-                entry.pop("draft")
-                entry["reason"] = "El borrador guardado ya no está disponible."
-                run.record(entry)
-                say(f"{problem_id} · {entry['reason']}")
-                return False
-        if not saved:
-            entry = {"id": problem_id, "time": time.time(), "status": "intentado", "model": args.model}
+                resumed_digest = None
+        history = previous_rounds(run, problem_id, signature) if not saved else []
+        entry = previous.copy() if saved else {
+            "id": problem_id, "time": time.time(), "status": "intentado", "model": args.model,
+            "target": signature, "advances": bool(history),
+        }
         account = args.codex_profiles.index(profile) + 1
         assigned_points = assigned.get("points")
         score = assigned_points if step and type(assigned_points) is int and assigned_points > 0 else item.get("points")
@@ -860,9 +1017,6 @@ def attempt(run, item, profile):
         difficulty = f"paso de reducción · dificultad del problema {item['difficulty']}" if step else f"dificultad {reported['difficulty']}"
         points = f" · {score} pt" if step and score else ""
         say(f"{problem_id} · {difficulty}/100{points} · cuenta {account}")
-        skeleton = assigned.get("skeleton", "")
-        if not isinstance(skeleton, str) or not skeleton.startswith("import "):
-            raise BotError("El desk no proporcionó un esqueleto Lean válido.")
         brief = ""
         if not saved:
             run.activity.phase(problem_id, "Consultando la ficha")
@@ -886,31 +1040,56 @@ def attempt(run, item, profile):
         }
         if not step and assigned.get("disproofSkeleton"):
             context["disproof_skeleton"] = assigned["disproofSkeleton"]
-        if not resumed_digest:
+        notes = list(dict.fromkeys(
+            record["summary"].strip()[:1000]
+            for _, record in history if record.get("summary")
+        ))[:4]
+        if not notes and previous.get("summary") and same_target and not saved:
+            notes = [previous["summary"][:1000]]
+        if notes:
+            context["tried_before"] = notes
+        if not draft:
+            for _, record in history:
+                if record.get("verdict") == "rechazado" and record.get("proof") and record.get("diagnostic"):
+                    context.update(
+                        previous_proof=record["proof"], diagnostic=record["diagnostic"],
+                        next_step=record.get("next_step", ""),
+                    )
+                    break
+        unchecked = history[0] if history and history[0][1].get("verdict") == "pendiente" else None
+        if not resumed_digest and not history:
             context["technique_samples"] = [
                 {"author": author, "source": f"https://github.com/{UPSTREAM}/pull/{number}", "method": method}
                 for author, number, method in TECHNIQUE_SAMPLES
             ]
         if resumed_digest:
-            lease.show("Borrador recuperado con una meta pendiente")
+            progress.show("Borrador recuperado con una meta pendiente")
+        elif history:
+            progress.show("Avances de rondas anteriores recuperados")
         remaining = args.minutes * 60
         reason = ""
         checked_proof = None
         with tempfile.TemporaryDirectory(prefix="attempt-", dir=folder) as temporary:
             temporary = Path(temporary)
             for attempt_number in range(1 if saved else args.repairs + 1):
+                checkpoint = None
                 if run.stop.is_set():
                     raise RunStopped
-                if lease.settled.is_set():
+                if progress.settled.is_set():
                     reason = "Left to Solve dio por cerrado el objetivo."
                     break
                 if remaining <= 0:
                     reason = "Se agotó el tiempo de Codex."
-                    lease.reason = "out_of_time"
+                    progress.reason = "out_of_time"
                     break
                 if saved:
                     proof = (folder / "verified" / f"{problem_id}.lean").read_text(encoding="utf-8")
                     summary = publication = next_step = ""
+                elif attempt_number == 0 and unchecked:
+                    checkpoint, round_record = unchecked
+                    proof, summary, next_step = (round_record[key] for key in ("proof", "summary", "next_step"))
+                    publication = ""
+                    progress.show("Candidato recuperado para verificar en Lean")
                 else:
                     started = time.monotonic()
                     try:
@@ -920,7 +1099,7 @@ def attempt(run, item, profile):
                             if context.get("previous_proof"):
                                 context["brief"].pop("notes", None)
                         context["remaining_seconds"] = int(remaining)
-                        lease.show("Codex está probando otra estrategia" if attempt_number else "Codex está buscando una prueba")
+                        progress.show("Codex está probando otra estrategia" if attempt_number else "Codex está buscando una prueba")
                         proof, summary, publication, next_step = run_model(
                             root, args.model, temporary, context, remaining,
                             high_reasoning=args.razonamiento_alto, fast=args.modo_rapido,
@@ -928,51 +1107,75 @@ def attempt(run, item, profile):
                         )
                     except CommandTimeout:
                         reason = "Se agotó el tiempo de Codex."
-                        lease.reason = "out_of_time"
+                        progress.reason = "out_of_time"
                         break
                     finally:
                         remaining -= time.monotonic() - started
+                    checkpoint = folder / "avances" / problem_id / f"{time.time_ns()}.json"
+                    round_record = {
+                        "target": signature, "model": args.model, "proof": proof, "summary": summary,
+                        "next_step": next_step, "source": publication,
+                        "verdict": "publicado" if publication and summary.strip() else (
+                            "pendiente" if proof.strip() else "sin_candidato"
+                        ),
+                    }
+                    save_progress(checkpoint, round_record)
+                    entry.update(unfinished=True, advances=True)
+                    if summary.strip():
+                        entry["summary"] = short_message(summary, 1200)
+                    run.record(entry)
                 if publication and summary.strip():
                     entry.pop("draft", None)
+                    entry.pop("unfinished", None)
                     entry.update(
                         status="omitido", reason="Codex identificó un resultado ya publicado.",
                         summary=short_message(summary, 1200), source=publication,
                     )
                     run.record(entry)
-                    lease.reason = "other"
+                    progress.reason = "other"
                     say(f"{problem_id} · omitido por resultado ya publicado · {publication}")
                     return False
                 if not proof.strip():
-                    entry["summary"] = short_message(summary, 1200)
                     reason = reason or "Codex terminó sin entregar una prueba completa."
-                    context["previous_attempt"] = entry["summary"]
+                    context["previous_attempt"] = summary.strip()[:1200]
                     if attempt_number and not (checked_proof and entry.get("draft")):
                         break
                     continue
                 if len(proof.encode()) > 200_000 or proof.splitlines()[0] != skeleton.splitlines()[0]:
                     reason = "El archivo excede el tamaño permitido o cambió el primer import del esqueleto."
+                    if checkpoint:
+                        save_progress(checkpoint, dict(round_record, verdict="inválido", diagnostic={"reason": reason}))
+                    if saved:
+                        entry.update(status="intentado", reason=reason)
+                        break
                     context["diagnostic"] = reason
-                    lease.reason = "does_not_elaborate"
+                    progress.reason = "does_not_elaborate"
                     continue
                 proof = proof.rstrip() + "\n"
                 if proof == checked_proof:
+                    if checkpoint:
+                        save_progress(checkpoint, dict(round_record, verdict="repetido"))
                     break
-                lease.show("Prueba en cola para Lean")
+                progress.show("Prueba en cola para Lean")
                 with run.checker_lock:
                     if run.stop.is_set():
                         raise RunStopped
-                    if lease.settled.is_set():
+                    if progress.settled.is_set():
                         reason = "Left to Solve dio por cerrado el objetivo."
                         break
-                    lease.show("Lean está verificando la prueba")
+                    progress.show("Lean está verificando la prueba")
                     diagnostic = check_proof(
                         root, relative, proof, temporary,
                         proof_type="step" if step else "proof", stop=run.stop,
                     )
                 checked_proof = proof
                 if diagnostic:
+                    if checkpoint:
+                        save_progress(checkpoint, dict(round_record, verdict="rechazado", diagnostic=diagnostic))
                     if saved:
-                        raise BotError(f"La prueba guardada de {problem_id} ya no supera el verificador.")
+                        reason = "La prueba guardada ya no supera el verificador. Quedó en el historial local."
+                        entry["status"] = "intentado"
+                        break
                     context.update(previous_proof=proof, diagnostic=diagnostic, next_step=next_step)
                     save_near_proof(run, entry, proof, diagnostic, next_step, resumed_digest)
                     detail = short_message(diagnostic.get("reason"))
@@ -980,46 +1183,33 @@ def attempt(run, item, profile):
                     reason = f"Lean rechazó la prueba. {detail}"
                     if excerpt:
                         reason = f"{reason} {excerpt}"
-                    lease.reason = "does_not_elaborate"
-                    lease.show(reason)
+                    progress.reason = "does_not_elaborate"
+                    progress.show(reason)
                     continue
                 result_folder = folder / "verified"
                 result_folder.mkdir(exist_ok=True)
                 proof_path = result_folder / f"{problem_id}.lean"
-                proof_path.write_text(proof, encoding="utf-8")
+                staged_proof = proof_path.with_suffix(".tmp")
+                staged_proof.write_text(proof, encoding="utf-8")
+                staged_proof.replace(proof_path)
                 entry.pop("reason", None)
                 entry.pop("draft", None)
-                entry.update(status="verificado", proof=str(proof_path))
+                entry.pop("unfinished", None)
+                entry.update(status="verificado", target=signature, proof=str(proof_path))
                 run.record(entry)
+                if checkpoint:
+                    save_progress(checkpoint, dict(round_record, verdict="verificado"))
                 say(f"Lean verificó la prueba. Archivo {proof_path}")
-                lease.reason = "other"
+                progress.reason = "other"
                 if args.create_pr:
-                    lease.show("Preparando la publicación en GitHub")
-                    with run.publish_lock:
-                        if run.stop.is_set():
-                            raise RunStopped
-                        lease.beat()
-                        try:
-                            if lease.settled.is_set():
-                                entry["reason"] = "Left to Solve dio por cerrado el objetivo antes del envío."
-                            elif pending(problem_id, stop=run.stop):
-                                entry["reason"] = "Hay un PR de prueba pendiente para este objetivo."
-                            else:
-                                url = publish(root, run.user, dict(entry, lease=token), proof, temporary)
-                                if url:
-                                    lease.reason = "submitted"
-                                    entry.update(status="enviado", url=url)
-                                    say(f"PR abierto: {url}")
-                        except BotError as error:
-                            if not isinstance(error, (GitHubUnavailable, CommandTimeout)) and not GITHUB_TRANSIENT.search(str(error)):
-                                raise
-                            entry["reason"] = f"Publicación pendiente por un fallo temporal. {short_message(error)}"
-                        run.record(entry)
-                        if entry.get("reason"):
-                            say(f"{problem_id} · {entry['reason']} Prueba guardada.")
+                    submit_verified(
+                        run, item, entry, proof, temporary, signature,
+                        lease=None if late_reservation else progress,
+                    )
                 return True
         if entry.get("draft"):
             reason += " Borrador guardado para reintentar la única meta pendiente."
+        entry.pop("unfinished", None)
         entry["reason"] = reason
         run.record(entry)
         note = short_message(entry.get("summary")) if args.progreso else ""
@@ -1105,7 +1295,10 @@ def local_batches(run):
 
 def backlog_batches(run):
     with run.state_lock:
-        entries = [entry.copy() for entry in run.journal.values() if entry.get("draft") or entry.get("status") == "verificado"]
+        entries = [
+            entry.copy() for entry in run.journal.values()
+            if entry.get("draft") or entry.get("unfinished") or entry.get("status") == "verificado"
+        ]
     reductions = {}
     for entry in sorted(entries, key=lambda entry: (entry.get("status") != "verificado", entry.get("time", 0))):
         problem_id = entry.get("id")
@@ -1180,6 +1373,8 @@ def run_workers(run):
     active = {}
     attempted = 0
     say(f"Capacidad: {run.args.parallel} problema(s) por cuenta · {len(slots)} en total.")
+    if getattr(run.args, "reservar_al_verificar", False):
+        say("Verificación local antes de reservar.")
     if run.args.modo_rapido:
         say("Modo rápido solicitado para las sesiones de Codex.")
     with ThreadPoolExecutor(max_workers=len(slots)) as pool:
@@ -1220,7 +1415,7 @@ def options():
     sub = parser.add_subparsers(dest="action", required=True)
     listing = sub.add_parser("listar", help="Consulta pública de solo lectura.")
     listing.add_argument("--cantidad", type=int, default=10)
-    run = sub.add_parser("ejecutar", help="Reserva, intenta y verifica pruebas.")
+    run = sub.add_parser("ejecutar", help="Intenta, verifica y publica pruebas de Lean.")
     panel = sub.add_parser("panel", help="Abre el monitor local del bot.")
     panel.add_argument("--puerto", dest="port", type=int, default=8765, help="Puerto local del panel (8765).")
     run.add_argument("--modelo", dest="model", required=True)
@@ -1234,6 +1429,14 @@ def options():
     )
     run.add_argument("--create-pr", action="store_true", help="Publica automáticamente cada prueba verificada.")
     run.add_argument(
+        "--reservar-al-verificar", action="store_true",
+        help="Busca y verifica localmente. Con --create-pr, reserva solo al tener una prueba verificada.",
+    )
+    run.add_argument(
+        "--reintentar-con-avances", action="store_true",
+        help="Incluye intentos cerrados con avances locales, además de los borradores que ya se retoman.",
+    )
+    run.add_argument(
         "--incluir-pasos", action="store_true",
         help="Incluye pasos pendientes de reducciones aceptadas cuyo problema cumple el límite.",
     )
@@ -1243,8 +1446,8 @@ def options():
     )
     run.add_argument("--progreso", action="store_true", help="Muestra las fases activas de cada problema.")
     run.add_argument(
-        "--paralelo", dest="parallel", type=int, choices=range(1, MAX_PARALLEL + 1), default=1,
-        metavar="1–5", help="Problemas simultáneos por cuenta de Codex.",
+        "--paralelo", dest="parallel", type=int, choices=range(1, MAX_LOCAL_PARALLEL + 1), default=1,
+        metavar="1–10", help="Problemas simultáneos por cuenta. Más de cinco requiere --reservar-al-verificar.",
     )
     run.add_argument(
         "--perfil-codex", dest="codex_profiles", type=Path, action="append", metavar="RUTA",
@@ -1265,6 +1468,8 @@ def options():
     ):
         parser.error("Revisa el nombre del modelo y los límites de ejecución.")
     if args.action == "ejecutar":
+        if args.parallel > MAX_PARALLEL and not args.reservar_al_verificar:
+            parser.error("Más de cinco problemas por cuenta requiere --reservar-al-verificar.")
         profiles = [path.expanduser().resolve() for path in args.codex_profiles or []]
         if len(profiles) > MAX_PROFILES or len(set(profiles)) != len(profiles):
             parser.error("Indica hasta dos perfiles de Codex en carpetas distintas.")
