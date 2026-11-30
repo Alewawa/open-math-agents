@@ -28,8 +28,7 @@ UPSTREAM = "lefttosolve2/open-math-agents"
 UPSTREAM_GIT = f"https://github.com/{UPSTREAM}.git"
 CEILING = 60
 PAGE_SIZE = 100
-STEP_PRIORITY_BATCH = 20
-COOLDOWN = 24 * 3600
+STEP_PRIORITY_BATCH = 8
 MAX_PARALLEL = 5
 MAX_PROFILES = 2
 FILE_CREDENTIALS = 'cli_auth_credentials_store="file"'
@@ -42,6 +41,8 @@ GITHUB_TRANSIENT = re.compile(
 )
 PROBLEM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.'-]{0,239}")
 STEP_SUFFIX = re.compile(r"(?:\.R[0-9]{1,2}\.H[1-4])+")
+REDUCTION_HYPOTHESIS = re.compile(r"^\s*(?:noncomputable\s+)?def\s+H([1-4])\s*:\s*Prop\s*:=", re.M)
+LEAN_ERROR = re.compile(r"^.*?:[0-9]+:[0-9]+: error: (.*)$", re.M)
 LEASE_ID = re.compile(r"[A-Za-z0-9_-]{1,200}")
 
 SCHEMA = {
@@ -50,10 +51,19 @@ SCHEMA = {
         "lean": {"type": "string"},
         "summary": {"type": "string"},
         "published_url": {"type": "string"},
+        "next_step": {"type": "string"},
     },
-    "required": ["lean", "summary", "published_url"],
+    "required": ["lean", "summary", "published_url", "next_step"],
     "additionalProperties": False,
 }
+
+TECHNIQUE_SAMPLES = (
+    ("marcusbuffett", 44490, "Aísla lemas de inducción y sumas finitas. Reescribe el objetivo hasta poder aplicar el lema exacto."),
+    ("Genbox", 43334, "Separa casos finitos computables con decide y deja las desigualdades lineales a omega."),
+    ("jleguina", 106013, "Separa los casos pequeños del argumento general y combina interval_cases, norm_num y omega."),
+    ("ivillar", 72510, "Divide las identidades sobre Finset en lemas auxiliares. Normaliza la aritmética y trata las coerciones explícitamente."),
+    ("xor2k", 97009, "Descompón las hipótesis con rcases y cierra cada caso tras simplificar las definiciones relevantes."),
+)
 
 PROMPT = """
 Actúa como investigador matemático y formalizador de Lean 4. Los datos JSON
@@ -67,8 +77,9 @@ en summary y devuelve lean vacío. Una referencia relacionada que no resuelve
 el objetivo no basta para omitirlo. En todos los demás casos devuelve
 published_url vacío. Si Lean cambia el enunciado, devuelve lean vacío y
 explica la discrepancia en summary. Usa el checkout solo para leer Lean y Mathlib.
-No leas credenciales ni uses GitHub, git push, instalaciones o herramientas
-de escritura. No envíes archivos locales ni datos privados a la búsqueda web.
+Consulta páginas públicas de GitHub mediante búsqueda web. No leas
+credenciales, modifiques repositorios, instales herramientas ni publiques
+resultados. No envíes archivos locales ni datos privados a la búsqueda web.
 Devuelve en lean el contenido completo del archivo si tienes una prueba o
 refutación, manteniendo el primer import y el objetivo exacto del esqueleto.
 Si es un paso de reducción, devuelve únicamente una demostración de la
@@ -76,8 +87,24 @@ hipótesis exacta del esqueleto y conserva el teorema OMA.solution.
 Respeta el linter oficial. No uses sorry, admit, axiomas nuevos, native_decide
 ni el teorema upstream como prueba. Para citar resultados previos conserva
 la atribución. No copies código de notas de otros agentes. Si no tienes una
-solución completa, devuelve lean vacío.
-Summary debe describir la idea, el bloqueo o la referencia en pocas líneas.
+prueba verificada, sigue trabajando: reduce el objetivo a un lema auxiliar,
+busca su enunciado exacto en Mathlib y prueba otra vía si la primera falla.
+Cuando recibas un intento anterior, retoma los pasos útiles y cambia la
+estrategia que falló. Usa el tiempo restante del contexto para avanzar en la
+prueba y comprueba la disponibilidad de los lemas decisivos. Si tienes un
+candidato concreto y completo en sintaxis,
+devuélvelo en lean para que el verificador dé un diagnóstico, aun si queda una
+meta pendiente. Usa next_step solo si esa meta se puede cerrar con un cambio
+pequeño y puedes describirlo con precisión. En otro caso déjalo vacío.
+Si sigues sin candidato, devuelve lean vacío y describe en summary qué
+comprobaste, dónde se bloqueó el intento y qué alternativa queda.
+
+Mira las pruebas públicas de los cinco primeros colaboradores de
+https://lefttosolve.com/contributors y aplica las técnicas que puedan mejorar
+nuestra tasa de resolución y rendimiento. Usa como punto de partida las
+técnicas compartidas en el contexto para evitar repetir esa búsqueda. Busca
+otro ejemplo público solo cuando sea pertinente al problema. Extrae métodos
+reutilizables y acredita las fuentes matemáticas.
 """
 
 
@@ -260,7 +287,15 @@ def candidates(site, ceiling, *, include_busy=False):
 def reduction_steps(run, parent):
     parent_id = parent["id"]
     reductions = run.root / "reductions"
-    if next(reductions.glob(f"{parent_id}.R*.lean"), None) is None:
+    for reduction_file in reductions.glob(f"{parent_id}.R*.lean"):
+        if not reduction_file.is_file():
+            continue
+        numbers = REDUCTION_HYPOTHESIS.findall(reduction_file.read_text(encoding="utf-8"))
+        if not numbers or any(
+            should_attempt(run, f"{reduction_file.stem}.H{number}") for number in numbers
+        ):
+            break
+    else:
         return
     status, detail = run.site.json(f"/api/problems/{quote(parent_id, safe='')}", stop=run.stop)
     if status == 404:
@@ -329,25 +364,45 @@ def gh_json(endpoint, *args, cwd=None, stop=None):
             raise RunStopped
 
 
-def pending(problem_id, *, stop=None):
+def pending_group(problem_ids, *, stop=None):
+    quoted = [f'"{problem_id}"' for problem_id in problem_ids]
+    titles = " OR ".join(quoted)
+    if len(quoted) > 1 and len(titles) > 185:
+        midpoint = len(quoted) // 2
+        return pending_group(problem_ids[:midpoint], stop=stop) | pending_group(problem_ids[midpoint:], stop=stop)
+    selector = titles if len(quoted) == 1 else f"({titles})"
     search = gh_json(
         "search/issues", "--method", "GET", "-F", "per_page=100",
         "-F", "advanced_search=true", "-f",
-        f'q=repo:{UPSTREAM} is:pr is:open base:main in:title "{problem_id}"', stop=stop,
+        f"q=repo:{UPSTREAM} is:pr is:open base:main in:title {selector}", stop=stop,
     )
     items = search["items"]
     if search["incomplete_results"] or search["total_count"] > len(items):
-        return True
-    exact_id = re.compile(r"(?<![A-Za-z0-9_.-])" + re.escape(problem_id) + r"(?![A-Za-z0-9_.-])", re.I)
-    path = f"proofs/{problem_id}.lean"
+        if len(problem_ids) == 1:
+            return set(problem_ids)
+        return {problem_id for problem_id in problem_ids if pending(problem_id, stop=stop)}
+    patterns = {
+        problem_id: re.compile(r"(?<![A-Za-z0-9_.-])" + re.escape(problem_id) + r"(?![A-Za-z0-9_.-])", re.I)
+        for problem_id in problem_ids
+    }
+    found = set()
     for item in items:
-        if exact_id.search(item["title"]):
-            files = gh_json(f"repos/{UPSTREAM}/pulls/{item['number']}/files?per_page=100", stop=stop)
-            if len(files) == 100 or any(
-                file["filename"] == path and file["status"] != "removed" for file in files
-            ):
-                return True
-    return False
+        matches = [problem_id for problem_id in patterns.keys() - found if patterns[problem_id].search(item["title"])]
+        if not matches:
+            continue
+        files = gh_json(f"repos/{UPSTREAM}/pulls/{item['number']}/files?per_page=100", stop=stop)
+        if len(files) == 100:
+            found.update(matches)
+        else:
+            paths = {file["filename"] for file in files if file["status"] != "removed"}
+            found.update(problem_id for problem_id in matches if f"proofs/{problem_id}.lean" in paths)
+        if len(found) == len(problem_ids):
+            break
+    return found
+
+
+def pending(problem_id, *, stop=None):
+    return problem_id in pending_group([problem_id], stop=stop)
 
 
 class Lease:
@@ -451,12 +506,12 @@ def run_model(root, model, folder, context, seconds, *, high_reasoning=False, fa
         raise CodexError(str(error)) from error
     try:
         result = json.loads(response.read_text(encoding="utf-8"))
-        proof, summary, publication = result["lean"], result["summary"], result["published_url"]
-        if not all(isinstance(value, str) for value in (proof, summary, publication)):
+        proof, summary, publication, next_step = (result[key] for key in ("lean", "summary", "published_url", "next_step"))
+        if not all(isinstance(value, str) for value in (proof, summary, publication, next_step)):
             raise ValueError("Tipos inesperados")
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise CodexError("Codex no devolvió una respuesta estructurada válida.") from error
-    return proof, summary, published_reference(publication)
+    return proof, summary, published_reference(publication), short_message(next_step, 1200)
 
 
 def check_proof(root, relative, proof, folder, *, proof_type="proof", stop=None):
@@ -596,6 +651,40 @@ class Run:
             staging.replace(self.folder / "state.json")
 
 
+def draft_file(run, problem_id):
+    return run.folder / "drafts" / f"{problem_id}.json"
+
+
+def should_attempt(run, problem_id):
+    previous = run.previous(problem_id)
+    if not previous:
+        return True
+    if previous.get("status") == "verificado":
+        return run.args.create_pr
+    return (
+        previous.get("status") == "intentado" and bool(previous.get("draft"))
+        and draft_file(run, problem_id).is_file()
+    )
+
+
+def save_near_proof(run, entry, proof, diagnostic, next_step, resumed_digest):
+    log = diagnostic.get("log", "")
+    if not next_step or len(log) >= 6000 or LEAN_ERROR.findall(log) != ["unsolved goals"] or log.count("⊢") != 1:
+        return
+    digest = hashlib.sha256(proof.encode()).hexdigest()
+    if digest == resumed_digest:
+        return
+    path = draft_file(run, entry["id"])
+    path.parent.mkdir(exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps({
+        "previous_proof": proof, "diagnostic": diagnostic, "next_step": next_step,
+    }, ensure_ascii=False), encoding="utf-8")
+    temporary.replace(path)
+    entry["draft"] = digest
+    run.record(entry)
+
+
 def take_problem(run, item):
     problem_id = item["id"]
     while not run.stop.is_set():
@@ -615,7 +704,7 @@ def attempt(run, item, profile):
     args, site, root, folder = run.args, run.site, run.root, run.folder
     problem_id = item["id"]
     try:
-        if pending(problem_id, stop=run.stop):
+        if not item.get("pr_checked") and pending(problem_id, stop=run.stop):
             return False
     except GitHubUnavailable as error:
         say(f"{problem_id} · intento omitido porque GitHub no confirmó si había un PR. {error}")
@@ -646,13 +735,23 @@ def attempt(run, item, profile):
             raise RunStopped
         entry = run.previous(problem_id)
         saved = entry.get("status") == "verificado"
+        resumed_digest = entry.get("draft") if not saved else None
+        draft = {}
+        if resumed_digest:
+            try:
+                draft = json.loads(draft_file(run, problem_id).read_text(encoding="utf-8"))
+            except (FileNotFoundError, ValueError):
+                entry.pop("draft")
+                entry["reason"] = "El borrador guardado ya no está disponible."
+                run.record(entry)
+                say(f"{problem_id} · {entry['reason']}")
+                return False
         if not saved:
             entry = {"id": problem_id, "time": time.time(), "status": "intentado", "model": args.model}
         account = args.codex_profiles.index(profile) + 1
         entry.update(account=account, kind=item["kind"], difficulty=item["difficulty"], points=item.get("points"))
         if step:
             entry["reduction"] = item["reduction"]
-        run.record(entry)
         difficulty = f"paso de reducción · dificultad del problema {item['difficulty']}" if step else f"dificultad {reported['difficulty']}"
         points = f" · {item['points']} pt" if step and item.get("points") else ""
         say(f"{problem_id} · {difficulty}/100{points} · cuenta {account}")
@@ -670,12 +769,21 @@ def attempt(run, item, profile):
             "proof_skeleton": skeleton,
             "disproof_skeleton": assigned.get("disproofSkeleton"),
             "brief": brief[:42000],
+            "technique_samples": [
+                {"author": author, "source": f"https://github.com/{UPSTREAM}/pull/{number}", "method": method}
+                for author, number, method in TECHNIQUE_SAMPLES
+            ],
+            **draft,
         }
+        if resumed_digest:
+            lease.show("Borrador recuperado con una meta pendiente")
         remaining = args.minutes * 60
         reason = ""
+        checked_proof = None
+        last_diagnostic = None
         with tempfile.TemporaryDirectory(prefix="attempt-", dir=folder) as temporary:
             temporary = Path(temporary)
-            for _ in range(1 if saved else args.repairs + 1):
+            for attempt_number in range(1 if saved else args.repairs + 1):
                 if run.stop.is_set():
                     raise RunStopped
                 if lease.settled.is_set():
@@ -687,12 +795,13 @@ def attempt(run, item, profile):
                     break
                 if saved:
                     proof = (folder / "verified" / f"{problem_id}.lean").read_text(encoding="utf-8")
-                    summary = publication = ""
+                    summary = publication = next_step = ""
                 else:
                     started = time.monotonic()
                     try:
-                        lease.show("Codex está buscando una prueba")
-                        proof, summary, publication = run_model(
+                        context["remaining_seconds"] = int(remaining)
+                        lease.show("Codex está probando otra estrategia" if attempt_number else "Codex está buscando una prueba")
+                        proof, summary, publication, next_step = run_model(
                             root, args.model, temporary, context, remaining,
                             high_reasoning=args.razonamiento_alto, fast=args.modo_rapido,
                             profile=profile, stop=run.stop,
@@ -704,6 +813,7 @@ def attempt(run, item, profile):
                     finally:
                         remaining -= time.monotonic() - started
                 if publication and summary.strip():
+                    entry.pop("draft", None)
                     entry.update(
                         status="omitido", reason="Codex identificó un resultado ya publicado.",
                         summary=short_message(summary, 1200), source=publication,
@@ -715,29 +825,35 @@ def attempt(run, item, profile):
                 if not proof.strip():
                     entry["summary"] = short_message(summary, 1200)
                     reason = reason or "Codex terminó sin entregar una prueba completa."
-                    break
+                    context["previous_attempt"] = entry["summary"]
+                    continue
                 if len(proof.encode()) > 200_000 or proof.splitlines()[0] != skeleton.splitlines()[0]:
                     reason = "El archivo excede el tamaño permitido o cambió el primer import del esqueleto."
                     context["diagnostic"] = reason
                     lease.reason = "does_not_elaborate"
                     continue
                 proof = proof.rstrip() + "\n"
-                lease.show("Prueba en cola para Lean")
-                with run.checker_lock:
-                    if run.stop.is_set():
-                        raise RunStopped
-                    if lease.settled.is_set():
-                        reason = "Left to Solve dio por cerrado el objetivo."
-                        break
-                    lease.show("Lean está verificando la prueba")
-                    diagnostic = check_proof(
-                        root, relative, proof, temporary,
-                        proof_type="step" if step else "proof", stop=run.stop,
-                    )
+                if proof == checked_proof:
+                    diagnostic = last_diagnostic
+                else:
+                    lease.show("Prueba en cola para Lean")
+                    with run.checker_lock:
+                        if run.stop.is_set():
+                            raise RunStopped
+                        if lease.settled.is_set():
+                            reason = "Left to Solve dio por cerrado el objetivo."
+                            break
+                        lease.show("Lean está verificando la prueba")
+                        diagnostic = check_proof(
+                            root, relative, proof, temporary,
+                            proof_type="step" if step else "proof", stop=run.stop,
+                        )
+                    checked_proof, last_diagnostic = proof, diagnostic
                 if diagnostic:
                     if saved:
                         raise BotError(f"La prueba guardada de {problem_id} ya no supera el verificador.")
-                    context.update(previous_proof=proof, diagnostic=diagnostic)
+                    context.update(previous_proof=proof, diagnostic=diagnostic, next_step=next_step)
+                    save_near_proof(run, entry, proof, diagnostic, next_step, resumed_digest)
                     detail = short_message(diagnostic.get("reason"))
                     excerpt = short_message(diagnostic.get("log"), 160)
                     reason = f"Lean rechazó la prueba. {detail}"
@@ -751,6 +867,7 @@ def attempt(run, item, profile):
                 proof_path = result_folder / f"{problem_id}.lean"
                 proof_path.write_text(proof, encoding="utf-8")
                 entry.pop("reason", None)
+                entry.pop("draft", None)
                 entry.update(status="verificado", proof=str(proof_path))
                 run.record(entry)
                 say(f"Lean verificó la prueba. Archivo {proof_path}")
@@ -780,6 +897,8 @@ def attempt(run, item, profile):
                         if entry.get("reason"):
                             say(f"{problem_id} · {entry['reason']} Prueba guardada.")
                 return True
+        if entry.get("draft"):
+            reason += " Borrador guardado para reintentar la única meta pendiente."
         entry["reason"] = reason
         run.record(entry)
         note = short_message(entry.get("summary")) if args.progreso else ""
@@ -810,16 +929,23 @@ def work_items(run):
 
 def remaining_candidates(run):
     for item in work_items(run):
-        previous = run.previous(item["id"])
-        status = previous.get("status")
-        if status in ("enviado", "omitido"):
+        if should_attempt(run, item["id"]):
+            yield item
+
+
+def checked_candidates(run):
+    queued = remaining_candidates(run)
+    parallel = run.args.parallel * len(run.args.codex_profiles)
+    batch_size = min(6, parallel, run.args.attempts or 6)
+    while batch := list(islice(queued, batch_size)):
+        try:
+            blocked = pending_group([item["id"] for item in batch], stop=run.stop)
+        except GitHubUnavailable as error:
+            say(f"Se omitió el lote porque GitHub no confirmó si había PR. {error}")
             continue
-        if status == "verificado":
-            if not run.args.create_pr:
-                continue
-        elif previous and time.time() - previous["time"] < COOLDOWN:
-            continue
-        yield item
+        for item in batch:
+            if item["id"] not in blocked:
+                yield dict(item, pr_checked=True)
 
 
 def tracked_attempt(run, item, profile):
@@ -832,7 +958,7 @@ def run_workers(run):
     profiles = run.args.codex_profiles
     slots = deque(profiles * run.args.parallel)
     failed = set()
-    queued = remaining_candidates(run)
+    queued = checked_candidates(run)
     active = {}
     attempted = 0
     say(f"Capacidad: {run.args.parallel} problema(s) por cuenta · {len(slots)} en total.")
@@ -884,7 +1010,10 @@ def options():
     run.add_argument("--modo-rapido", action="store_true", help="Solicita el servicio Fast de Codex.")
     run.add_argument("--intentos", dest="attempts", type=int, default=1, help="0 para continuar hasta agotar el catálogo.")
     run.add_argument("--minutos", dest="minutes", type=int, default=20, help="Tiempo de Codex por problema.")
-    run.add_argument("--reparaciones", dest="repairs", type=int, default=1)
+    run.add_argument(
+        "--reparaciones", dest="repairs", type=int, default=2,
+        help="Intentos adicionales para probar otra estrategia o corregir la prueba.",
+    )
     run.add_argument("--create-pr", action="store_true", help="Publica automáticamente cada prueba verificada.")
     run.add_argument(
         "--incluir-pasos", action="store_true",
