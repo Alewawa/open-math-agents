@@ -99,6 +99,14 @@ Este modo permite diez objetivos simultáneos por cuenta. El verificador compart
 
 El bot prepara los siguientes objetivos en segundo plano. Con la reserva tardía, el envío también se hace en segundo plano y el agente pasa a otro problema al terminar la verificación. Cada envío conserva su comprobación de PR pendientes y su reserva exacta. `--progreso` muestra el tiempo de cada ronda de Codex, la espera y el tiempo de Lean, y el tiempo de envío. Durante un intento, Lean comprueba cada candidato distinto una sola vez.
 
+Con `--reservar-al-verificar --create-pr`, el bot reencola los envíos aplazados por fallos temporales de GitHub o cuando la reserva queda sin confirmar. Hace hasta dos reintentos adicionales en segundo plano. Las pruebas que sigan pendientes quedan en el historial para otra ejecución. Si ya hay un PR abierto para el mismo objetivo, conserva la prueba local.
+
+Para revisar y enviar exclusivamente las pruebas verificadas del historial, ejecuta este comando con el checkout libre. El comando lee los ID guardados, vuelve a comprobar las pruebas en Lean y usa la misma cola de envío.
+
+```bash
+python3 tools/lefttosolve-bot/lefttosolve_bot.py enviar-pendientes --repo ../oma-trabajo
+```
+
 Las rondas completadas guardan sus notas, candidatos y diagnósticos de Lean en `../oma-trabajo/.oma/lefttosolve-bot/avances/<id>/`. Si una sesión se interrumpe con un candidato guardado pendiente de revisión, la siguiente sesión lo comprueba en Lean. Las rondas posteriores reciben un resumen de las vías ya probadas. Usa `--reintentar-con-avances` para volver a incluir objetivos que se cerraron sin una prueba, además de los borradores que ya se reanudan por defecto.
 
 ## Progreso y pasos de reducción

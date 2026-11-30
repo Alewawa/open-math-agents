@@ -7,9 +7,10 @@ from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 import fcntl
 import hashlib
+import heapq
 import json
 import os
-from itertools import chain, islice
+from itertools import chain, count, islice
 from math import inf
 from pathlib import Path
 import re
@@ -37,6 +38,8 @@ SITE_RETRY_DELAYS = (3, 10, 25)
 SITE_TRANSIENT_CURL = {5, 6, 7, 16, 18, 28, 35, 52, 55, 56, 92}
 GITHUB_RETRY_DELAYS = (5, 15, 30)
 GITHUB_PUBLICATION_COOLDOWN = 60
+PUBLICATION_RETRY_DELAY = 60
+MAX_PUBLICATION_RETRIES = 2
 GITHUB_TRANSIENT = re.compile(
     r"\b(?:HTTP(?:/[\d.]+)? (?:408|429|5\d\d)|(?:returned error|status code):? (?:408|429|5\d\d))\b"
     r"|\brate limit\b|i/o timeout|TLS handshake timeout|connection reset|connection refused"
@@ -788,7 +791,7 @@ class Run:
     publish_lock: threading.Lock = field(default_factory=threading.Lock)
     stop: threading.Event = field(default_factory=threading.Event)
     discovery_stop: threading.Event = field(default_factory=threading.Event, init=False)
-    publisher: ThreadPoolExecutor | None = field(default=None, init=False)
+    publisher: "Publisher | None" = field(default=None, init=False)
     github_retry_at: float = field(default=0, init=False)
     activity: Activity = field(init=False)
 
@@ -984,11 +987,12 @@ def submit_verified(run, item, entry, proof, folder, signature, lease=None):
     with run.publish_lock, ExitStack() as stack:
         if run.stop.is_set():
             raise RunStopped
+        entry.pop("reason", None)
         try:
             if late_reservation:
                 if time.monotonic() < run.github_retry_at:
                     entry["reason"] = "Envío aplazado mientras se recupera GitHub."
-                    return
+                    return run.github_retry_at
                 current = public_assignment(run, item)
                 if current is None:
                     entry["reason"] = "El objetivo dejó de estar disponible para el envío."
@@ -1006,11 +1010,11 @@ def submit_verified(run, item, entry, proof, folder, signature, lease=None):
                 reservation = stack.enter_context(reserve(run, item, wait_for_capacity=False))
                 if reservation is None:
                     entry["reason"] = "Prueba en cola para publicar cuando haya una reserva disponible."
-                    return
+                    return time.monotonic() + PUBLICATION_RETRY_DELAY
                 assigned, lease = reservation
                 if lease.token.startswith("offline-"):
                     entry["reason"] = "El sitio está en modo degradado. La prueba quedó en cola para publicar."
-                    return
+                    return time.monotonic() + PUBLICATION_RETRY_DELAY
                 if publication_signature(run, item, assigned) != signature:
                     entry["reason"] = "El objetivo de la reserva cambió. La prueba se volverá a verificar antes del envío."
                     return
@@ -1030,6 +1034,8 @@ def submit_verified(run, item, entry, proof, folder, signature, lease=None):
             if late_reservation:
                 run.github_retry_at = time.monotonic() + GITHUB_PUBLICATION_COOLDOWN
             entry["reason"] = f"Publicación pendiente por un fallo temporal. {short_message(error)}"
+            if late_reservation:
+                return run.github_retry_at
         finally:
             run.record(entry)
             if entry.get("reason"):
@@ -1047,7 +1053,7 @@ def publish_from_disk(run, item, entry, signature, digest):
             if hashlib.sha256(proof.encode()).hexdigest() != digest:
                 raise BotError("El archivo verificado cambió mientras esperaba el envío.")
             with tempfile.TemporaryDirectory(prefix="publish-", dir=run.folder) as directory:
-                submit_verified(run, item, entry, proof, Path(directory), signature)
+                return submit_verified(run, item, entry, proof, Path(directory), signature)
         except RunStopped:
             return
         except Exception as error:
@@ -1057,6 +1063,65 @@ def publish_from_disk(run, item, entry, signature, digest):
         finally:
             if run.args.progreso:
                 say(f"{problem_id} · etapa de envío {time.monotonic() - started:.1f} s")
+
+
+class Publisher:
+    def __init__(self, run):
+        self.run = run
+        self.changed = threading.Condition()
+        self.jobs = []
+        self.order = count()
+        self.closed = False
+
+    def __enter__(self):
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lefttosolve-publisher")
+        self.worker = self.executor.submit(self.work)
+        return self
+
+    def __exit__(self, error, *_):
+        with self.changed:
+            self.closed = True
+            if error is not None:
+                self.run.stop.set()
+            self.changed.notify()
+        try:
+            self.worker.result()
+        except KeyboardInterrupt:
+            self.run.stop.set()
+            with self.changed:
+                self.changed.notify()
+            raise
+        finally:
+            self.executor.shutdown()
+
+    def submit(self, item, entry, signature, digest, *, when=None, retries=0):
+        ready_at = time.monotonic() if when is None else when
+        with self.changed:
+            heapq.heappush(self.jobs, (ready_at, next(self.order), retries, (item, entry, signature, digest)))
+            self.changed.notify()
+
+    def work(self):
+        while True:
+            with self.changed:
+                while not self.run.stop.is_set():
+                    if not self.jobs:
+                        if self.closed:
+                            return
+                        self.changed.wait()
+                        continue
+                    delay = self.jobs[0][0] - time.monotonic()
+                    if delay > 0:
+                        self.changed.wait(delay)
+                        continue
+                    _, _, retries, job = heapq.heappop(self.jobs)
+                    break
+                else:
+                    return
+            retry_at = publish_from_disk(self.run, *job)
+            if retry_at is not None and retries < MAX_PUBLICATION_RETRIES and not self.run.stop.is_set():
+                if self.run.args.progreso:
+                    say(f"{job[0]['id']} · queda en la cola de reintentos de envío.")
+                self.submit(*job, when=retry_at, retries=retries + 1)
 
 
 def attempt(run, item, profile):
@@ -1088,6 +1153,8 @@ def attempt(run, item, profile):
             raise RunStopped
         previous = run.previous(problem_id)
         saved = previous.get("status") == "verificado"
+        if getattr(args, "action", None) == "enviar-pendientes" and not saved:
+            return False
         skeleton = assigned.get("skeleton")
         if not isinstance(skeleton, str) or not skeleton.startswith("import "):
             raise BotError(f"El sitio no proporcionó un esqueleto Lean válido para {problem_id}.")
@@ -1176,7 +1243,7 @@ def attempt(run, item, profile):
                 if progress.settled.is_set():
                     reason = "Left to Solve dio por cerrado el objetivo."
                     break
-                if remaining <= 0:
+                if not saved and remaining <= 0:
                     reason = "Se agotó el tiempo de Codex."
                     progress.reason = "out_of_time"
                     break
@@ -1327,7 +1394,7 @@ def attempt(run, item, profile):
                     submit_signature = assignment_signature(assigned, checked_reduction=checked_reduction)
                     if late_reservation and run.publisher is not None:
                         run.publisher.submit(
-                            publish_from_disk, run, item, entry.copy(), submit_signature,
+                            item, entry.copy(), submit_signature,
                             hashlib.sha256(proof.encode()).hexdigest(),
                         )
                     else:
@@ -1416,11 +1483,12 @@ def local_batches(run):
         yield [parent for parent in batch if parent.get("liveAgents") == 0]
 
 
-def backlog_batches(run):
+def backlog_batches(run, *, verified_only=False):
     with run.state_lock:
         entries = [
             entry.copy() for entry in run.journal.values()
-            if entry.get("draft") or entry.get("unfinished") or entry.get("status") == "verificado"
+            if entry.get("status") == "verificado"
+            or (not verified_only and (entry.get("draft") or entry.get("unfinished")))
         ]
     reductions = {}
     for entry in sorted(entries, key=lambda entry: (entry.get("status") != "verificado", entry.get("time", 0))):
@@ -1465,6 +1533,10 @@ def remaining_candidates(run, items=None, *, seen=None):
 
 
 def checked_candidates(run):
+    if getattr(run.args, "action", None) == "enviar-pendientes":
+        for batch in backlog_batches(run, verified_only=True):
+            yield from batch
+        return
     parallel = run.args.parallel * len(run.args.codex_profiles)
     batch_size = min(6, parallel, run.args.attempts or 6)
     batches = local_batches(run) if run.args.cola_local and run.args.incluir_pasos else (None,)
@@ -1504,8 +1576,12 @@ def run_workers(run):
     exhausted = False
     attempted = 0
     late_reservation = getattr(run.args, "reservar_al_verificar", False)
-    say(f"Capacidad: {run.args.parallel} problema(s) por cuenta · {capacity} en total.")
-    if late_reservation:
+    send_only = getattr(run.args, "action", None) == "enviar-pendientes"
+    if send_only:
+        say("Buscando pruebas verificadas pendientes de envío en el historial local.")
+    else:
+        say(f"Capacidad: {run.args.parallel} problema(s) por cuenta · {capacity} en total.")
+    if late_reservation and not send_only:
         say("Verificación local antes de reservar.")
         if run.args.create_pr:
             say("GitHub se comprobará al publicar una prueba verificada.")
@@ -1513,7 +1589,7 @@ def run_workers(run):
         say("Modo rápido solicitado para las sesiones de Codex.")
     with ExitStack() as stack:
         if late_reservation and run.args.create_pr:
-            run.publisher = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+            run.publisher = stack.enter_context(Publisher(run))
         finder = stack.enter_context(ThreadPoolExecutor(max_workers=1))
         pool = stack.enter_context(ThreadPoolExecutor(max_workers=capacity))
         try:
@@ -1558,7 +1634,10 @@ def run_workers(run):
         finally:
             run.discovery_stop.set()
     run.publisher = None
-    say(f"Problemas intentados en esta ejecución: {attempted}.")
+    if send_only:
+        say(f"Pruebas guardadas revisadas en esta ejecución: {attempted}.")
+    else:
+        say(f"Problemas intentados en esta ejecución: {attempted}.")
     if failed:
         raise BotError(f"Codex presentó un error en {len(failed)} cuenta(s). Revisa los mensajes anteriores.")
 
@@ -1569,6 +1648,12 @@ def options():
     listing = sub.add_parser("listar", help="Consulta pública de solo lectura.")
     listing.add_argument("--cantidad", type=int, default=10)
     run = sub.add_parser("ejecutar", help="Intenta, verifica y publica pruebas de Lean.")
+    send = sub.add_parser("enviar-pendientes", help="Revisa y publica únicamente pruebas verificadas del historial.")
+    send.set_defaults(
+        create_pr=True, reservar_al_verificar=True, incluir_pasos=True, progreso=True,
+        codex_profiles=[None], parallel=1, attempts=0, minutes=0, repairs=0,
+        model=None, modo_rapido=False, razonamiento_alto=False,
+    )
     panel = sub.add_parser("panel", help="Abre el monitor local del bot.")
     panel.add_argument("--puerto", dest="port", type=int, default=8765, help="Puerto local del panel (8765).")
     run.add_argument("--modelo", dest="model", required=True)
@@ -1576,10 +1661,11 @@ def options():
     run.add_argument("--modo-rapido", action="store_true", help="Solicita el servicio Fast de Codex.")
     run.add_argument("--intentos", dest="attempts", type=int, default=1, help="0 para continuar hasta agotar el catálogo.")
     run.add_argument("--minutos", dest="minutes", type=int, default=20, help="Tiempo de Codex por problema.")
-    run.add_argument(
-        "--minutos-lean", dest="lean_minutes", type=int, default=0,
-        help="Límite en minutos para cada verificación local de Lean. 0 permite que termine a su ritmo.",
-    )
+    for action in (run, send):
+        action.add_argument(
+            "--minutos-lean", dest="lean_minutes", type=int, default=0,
+            help="Límite en minutos para cada verificación local de Lean. 0 permite que termine a su ritmo.",
+        )
     run.add_argument(
         "--reparaciones", dest="repairs", type=int, default=2,
         help="Máximo de rondas adicionales para probar otra estrategia o corregir el candidato.",
@@ -1610,17 +1696,19 @@ def options():
         "--perfil-codex", dest="codex_profiles", type=Path, action="append", metavar="RUTA",
         help="Carpeta de una sesión de Codex. Puedes indicar hasta dos perfiles.",
     )
-    for action in (run, panel, sub.add_parser("estado", help="Consulta el historial y el estado de los PR.")):
+    for action in (run, send, panel, sub.add_parser("estado", help="Consulta el historial y el estado de los PR.")):
         action.add_argument("--repo", type=Path, default=Path.cwd(), help="Checkout de Open Math Agents con Lean preparado.")
-    for action in (listing, run):
+    for action in (listing, run, send):
         action.add_argument("--max-dificultad", dest="max_difficulty", type=int, default=60, choices=range(1, CEILING + 1), metavar="1–60")
     args = parser.parse_args()
     if args.action == "listar" and args.cantidad < 1:
         parser.error("--cantidad debe ser positiva.")
     if args.action == "panel" and not 1 <= args.port <= 65535:
         parser.error("--puerto debe estar entre 1 y 65535.")
+    if args.action in ("ejecutar", "enviar-pendientes") and args.lean_minutes < 0:
+        parser.error("--minutos-lean debe ser 0 o mayor.")
     if args.action == "ejecutar" and (
-        args.attempts < 0 or args.minutes < 1 or args.lean_minutes < 0 or args.repairs < 0
+        args.attempts < 0 or args.minutes < 1 or args.repairs < 0
         or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", args.model)
     ):
         parser.error("Revisa el nombre del modelo y los límites de ejecución.")
@@ -1651,7 +1739,7 @@ def main():
         except KeyboardInterrupt:
             say("Panel cerrado.")
         return
-    if args.action == "ejecutar":
+    if args.action in ("ejecutar", "enviar-pendientes"):
         if not (root / "tools" / "check.sh").is_file() or not (root / ".oma" / "formal-conjectures" / "lean-toolchain").is_file():
             raise BotError("Pasa un checkout preparado con tools/oma.sh setup mediante --repo.")
         folder.mkdir(parents=True, exist_ok=True)
@@ -1659,7 +1747,7 @@ def main():
         say("Todavía no hay historial en ese checkout.")
         return
     with (folder / "lock").open("a", encoding="utf-8") as lock:
-        if args.action == "ejecutar":
+        if args.action in ("ejecutar", "enviar-pendientes"):
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
