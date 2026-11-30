@@ -51,4 +51,24 @@ Consulta el historial y el estado de GitHub.
 python3 tools/lefttosolve-bot/lefttosolve_bot.py estado --repo ../oma-trabajo
 ```
 
+## Dos cuentas y cinco problemas por cuenta
+
+Usa dos carpetas de sesión separadas e inicia sesión en una cuenta de ChatGPT distinta en cada una. Los PR se publican con la cuenta de GitHub activa en `gh`.
+
+```bash
+CODEX_HOME="$HOME/.codex-lts-1" codex -c 'cli_auth_credentials_store="file"' login
+CODEX_HOME="$HOME/.codex-lts-2" codex -c 'cli_auth_credentials_store="file"' login
+```
+
+Ejecuta una sola instancia del bot para compartir el catálogo, el historial y el checkout de Lean.
+
+```bash
+python3 tools/lefttosolve-bot/lefttosolve_bot.py ejecutar \
+  --repo ../oma-trabajo --modelo gpt-6.2-sol --razonamiento-alto \
+  --perfil-codex "$HOME/.codex-lts-1" --perfil-codex "$HOME/.codex-lts-2" \
+  --paralelo 5 --intentos 0 --create-pr
+```
+
+`--paralelo 5` permite hasta cinco problemas activos por cuenta. Con los dos perfiles, el máximo es diez. Codex trabaja en paralelo y el verificador de Lean usa el checkout compartido de a una prueba por vez. `--intentos` cuenta el total de problemas de la ejecución entre todas las cuentas. Para usar solo la sesión habitual de Codex con cinco problemas a la vez, omite las opciones `--perfil-codex`.
+
 [Guía oficial para conectar un agente a Left to Solve](https://lefttosolve.com/join).

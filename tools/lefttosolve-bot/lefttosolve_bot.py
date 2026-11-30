@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Selecciona problemas de Left to Solve y verifica pruebas de Lean 4."""
 import argparse
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack, suppress
+from dataclasses import dataclass, field
 import fcntl
 import hashlib
 import json
@@ -22,6 +26,9 @@ UPSTREAM_GIT = f"https://github.com/{UPSTREAM}.git"
 CEILING = 60
 PAGE_SIZE = 100
 COOLDOWN = 24 * 3600
+MAX_PARALLEL = 5
+MAX_PROFILES = 2
+FILE_CREDENTIALS = 'cli_auth_credentials_store="file"'
 PROBLEM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.'-]{0,239}")
 LEASE_ID = re.compile(r"[A-Za-z0-9_-]{1,200}")
 
@@ -64,29 +71,61 @@ class CommandTimeout(BotError):
     pass
 
 
+class CodexError(BotError):
+    pass
+
+
+class RunStopped(Exception):
+    pass
+
+
 def say(message):
     print(message, flush=True)
 
 
-def command(args, cwd=None, *, data=None, env=None, timeout=60, check=True):
+def stop_process(process):
+    with suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGTERM)
     try:
-        with subprocess.Popen(
-            args, cwd=cwd, env=env, text=True, start_new_session=True,
-            stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        ) as process:
+        process.communicate(timeout=3)
+    except subprocess.TimeoutExpired:
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.communicate()
+
+
+def command(args, cwd=None, *, data=None, env=None, timeout=60, check=True, stop=None):
+    if stop is not None and stop.is_set():
+        raise RunStopped
+    try:
+        with ExitStack() as stack:
+            stdin = subprocess.DEVNULL
+            if data is not None:
+                stdin = stack.enter_context(tempfile.TemporaryFile())
+                stdin.write(data.encode("utf-8"))
+                stdin.seek(0)
+            process = stack.enter_context(subprocess.Popen(
+                args, cwd=cwd, env=env, text=True, encoding="utf-8", start_new_session=True,
+                stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ))
+            deadline = time.monotonic() + timeout
             try:
-                stdout, stderr = process.communicate(data, timeout=timeout)
-            except (KeyboardInterrupt, subprocess.TimeoutExpired) as error:
-                os.killpg(process.pid, signal.SIGTERM)
-                try:
-                    process.communicate(timeout=3)
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.communicate()
-                if isinstance(error, KeyboardInterrupt):
-                    raise
-                raise CommandTimeout(f"{args[0]} superó su límite de tiempo.") from error
+                while True:
+                    if stop is not None and stop.is_set():
+                        raise RunStopped
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise CommandTimeout(f"{args[0]} superó su límite de tiempo.")
+                    try:
+                        stdout, stderr = process.communicate(
+                            timeout=remaining if stop is None else min(remaining, 1),
+                        )
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+            except (KeyboardInterrupt, CommandTimeout, RunStopped):
+                stop_process(process)
+                raise
     except FileNotFoundError as error:
         raise BotError(f"Instala {args[0]} y comprueba que esté en PATH.") from error
     if check and process.returncode:
@@ -95,15 +134,31 @@ def command(args, cwd=None, *, data=None, env=None, timeout=60, check=True):
     return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
 
 
-class Site:
-    def __init__(self):
+class RequestSpacing:
+    def __init__(self, seconds):
         self.lock = threading.Lock()
         self.next_request = 0
+        self.seconds = seconds
 
-    def request(self, path, method="GET", **params):
+    def wait(self, stop=None):
         with self.lock:
-            time.sleep(max(0, self.next_request - time.monotonic()))
-            self.next_request = time.monotonic() + 3
+            delay = max(0, self.next_request - time.monotonic())
+            if stop is None:
+                time.sleep(delay)
+            elif stop.wait(delay):
+                raise RunStopped
+            self.next_request = time.monotonic() + self.seconds
+
+
+github_search = RequestSpacing(2.5)
+
+
+class Site:
+    def __init__(self):
+        self.spacing = RequestSpacing(3)
+
+    def request(self, path, method="GET", *, stop=None, **params):
+        self.spacing.wait(stop)
         url = SITE + path + ("?" + urlencode(params) if params else "")
         result = command([
             "curl", "--disable", "--silent", "--show-error", "--max-time", "30",
@@ -162,19 +217,20 @@ def candidates(site, ceiling):
             return
 
 
-def gh_json(endpoint, *args, cwd=None):
-    response = command(["gh", "api", endpoint, *args], cwd, timeout=50)
+def gh_json(endpoint, *args, cwd=None, stop=None):
+    response = command(["gh", "api", endpoint, *args], cwd, timeout=50, stop=stop)
     try:
         return json.loads(response.stdout)
     except ValueError as error:
         raise BotError("GitHub devolvió una respuesta inesperada.") from error
 
 
-def pending(problem_id):
+def pending(problem_id, *, stop=None):
+    github_search.wait(stop)
     search = gh_json(
         "search/issues", "--method", "GET", "-F", "per_page=100",
         "-F", "advanced_search=true", "-f",
-        f'q=repo:{UPSTREAM} is:pr is:open base:main in:title "{problem_id}"',
+        f'q=repo:{UPSTREAM} is:pr is:open base:main in:title "{problem_id}"', stop=stop,
     )
     items = search["items"]
     if search["incomplete_results"] or search["total_count"] > len(items):
@@ -183,7 +239,7 @@ def pending(problem_id):
     path = f"proofs/{problem_id}.lean"
     for item in items:
         if exact_id.search(item["title"]):
-            files = gh_json(f"repos/{UPSTREAM}/pulls/{item['number']}/files?per_page=100")
+            files = gh_json(f"repos/{UPSTREAM}/pulls/{item['number']}/files?per_page=100", stop=stop)
             if len(files) == 100 or any(
                 file["filename"] == path and file["status"] != "removed" for file in files
             ):
@@ -238,36 +294,54 @@ class Lease:
             say(f"No se pudo liberar {self.problem_id}. La reserva caducará.")
 
 
-def run_model(root, model, folder, context, seconds, *, high_reasoning=False):
-    schema = folder / "schema.json"
-    schema.write_text(json.dumps(SCHEMA), encoding="utf-8")
-    response = folder / "response.json"
-    response.unlink(missing_ok=True)
+def codex_environment(profile):
     env = {
         key: value for key, value in os.environ.items()
         if not key.upper().startswith(("GH_", "GITHUB_", "GIT_", "SSH_", "AWS_"))
     }
+    if profile is not None:
+        for name in ("CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_API_KEY"):
+            env.pop(name, None)
+        env["CODEX_HOME"] = str(profile)
+    return env
+
+
+def run_model(root, model, folder, context, seconds, *, high_reasoning=False, profile=None, stop=None):
+    schema = folder / "schema.json"
+    schema.write_text(json.dumps(SCHEMA), encoding="utf-8")
+    response = folder / "response.json"
+    response.unlink(missing_ok=True)
     codex = [
         "codex", "-a", "never", "exec", "--ignore-user-config", "--ephemeral",
         "--sandbox", "read-only", "-c", 'web_search="live"', "--model", model,
     ]
     if high_reasoning:
         codex.extend(["-c", 'model_reasoning_effort="high"'])
+    if profile is not None:
+        codex.extend(["-c", FILE_CREDENTIALS])
     codex.extend([
         "--output-schema", str(schema), "--output-last-message", str(response), "-",
     ])
-    command(codex, root, env=env, timeout=seconds, data=PROMPT + "\n" + json.dumps(context, ensure_ascii=False))
+    try:
+        command(
+            codex, root, env=codex_environment(profile), timeout=seconds, stop=stop,
+            data=PROMPT + "\n" + json.dumps(context, ensure_ascii=False),
+        )
+    except CommandTimeout:
+        raise
+    except BotError as error:
+        raise CodexError(str(error)) from error
     try:
         result = json.loads(response.read_text(encoding="utf-8"))
         proof, summary = result["lean"], result["summary"]
         if not isinstance(proof, str) or not isinstance(summary, str):
             raise ValueError("Tipos inesperados")
     except (OSError, ValueError, KeyError, TypeError) as error:
-        raise BotError("Codex no devolvió una respuesta estructurada válida.") from error
+        raise CodexError("Codex no devolvió una respuesta estructurada válida.") from error
     return proof, summary
 
 
-def check_proof(root, relative, proof, folder):
+def check_proof(root, relative, proof, folder, *, stop=None):
     path = root / relative
     path.parent.mkdir(exist_ok=True)
     verdict_file = folder / "verdict.json"
@@ -278,7 +352,7 @@ def check_proof(root, relative, proof, folder):
     try:
         checked = command(
             ["bash", "tools/check.sh", relative, str(verdict_file)],
-            root, timeout=3200, check=False,
+            root, timeout=3200, check=False, stop=stop,
         )
         try:
             verdict = json.loads(verdict_file.read_text(encoding="utf-8"))
@@ -357,20 +431,52 @@ def publish(root, user, entry, proof, folder):
     )
 
 
-def save_state(folder, journal):
-    staging = folder / "state.tmp"
-    staging.write_text(json.dumps(journal, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    staging.replace(folder / "state.json")
+@dataclass
+class Run:
+    args: argparse.Namespace
+    site: Site
+    root: Path
+    user: dict
+    folder: Path
+    journal: dict
+    state_lock: threading.Lock = field(default_factory=threading.Lock)
+    checker_lock: threading.Lock = field(default_factory=threading.Lock)
+    publish_lock: threading.Lock = field(default_factory=threading.Lock)
+    stop: threading.Event = field(default_factory=threading.Event)
+
+    def previous(self, problem_id):
+        with self.state_lock:
+            return self.journal.get(problem_id, {}).copy()
+
+    def record(self, entry):
+        with self.state_lock:
+            self.journal[entry["id"]] = entry.copy()
+            staging = self.folder / "state.tmp"
+            staging.write_text(
+                json.dumps(self.journal, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+            )
+            staging.replace(self.folder / "state.json")
 
 
-def attempt(args, site, root, user, item, folder, journal):
+def take_problem(run, problem_id):
+    while not run.stop.is_set():
+        status, assigned = run.site.json(
+            "/api/desk/next", handle=run.user["login"], agent="codex", kind="open",
+            problem=problem_id, exact=1, event=0, stop=run.stop,
+        )
+        if status != 429 and assigned.get("error") != "too_many_leases":
+            return status, assigned
+        say(f"{problem_id} · el sitio limitó las reservas. Reintento en un minuto.")
+        run.stop.wait(60)
+    raise RunStopped
+
+
+def attempt(run, item, profile):
+    args, site, root, folder = run.args, run.site, run.root, run.folder
     problem_id = item["id"]
-    if pending(problem_id):
+    if pending(problem_id, stop=run.stop):
         return False
-    status, assigned = site.json(
-        "/api/desk/next", handle=user["login"], agent="codex", kind="open",
-        problem=problem_id, exact=1, event=0,
-    )
+    status, assigned = take_problem(run, problem_id)
     if status in (404, 409):
         return False
     token = assigned.get("lease")
@@ -386,19 +492,21 @@ def attempt(args, site, root, user, item, folder, journal):
         ):
             say(f"Se devolvió una reserva que ya no cumple los filtros de {problem_id}.")
             return False
-        entry = journal.get(problem_id)
-        saved = entry if entry and entry["status"] == "verificado" else None
+        if run.stop.is_set():
+            raise RunStopped
+        entry = run.previous(problem_id)
+        saved = entry.get("status") == "verificado"
         if not saved:
             entry = {"id": problem_id, "time": time.time(), "status": "intentado", "model": args.model}
-        journal[problem_id] = entry
-        save_state(folder, journal)
-        say(f"{problem_id} · dificultad {reported['difficulty']}/100")
+        run.record(entry)
+        account = args.codex_profiles.index(profile) + 1
+        say(f"{problem_id} · dificultad {reported['difficulty']}/100 · cuenta {account}")
         skeleton = assigned.get("skeleton", "")
         if not isinstance(skeleton, str) or not skeleton.startswith("import "):
             raise BotError("El desk no proporcionó un esqueleto Lean válido.")
         brief = ""
         if not saved:
-            status, brief = site.request(f"/p/{quote(problem_id, safe='')}/agent.txt")
+            status, brief = site.request(f"/p/{quote(problem_id, safe='')}/agent.txt", stop=run.stop)
             if status != 200:
                 raise BotError(f"No se pudo leer la ficha de {problem_id} (HTTP {status}).")
         context = {
@@ -407,25 +515,29 @@ def attempt(args, site, root, user, item, folder, journal):
             "disproof_skeleton": assigned.get("disproofSkeleton"),
             "brief": brief[:42000],
         }
-        deadline = time.monotonic() + args.minutes * 60
+        remaining = args.minutes * 60
         lease.reason = "out_of_time"
         with tempfile.TemporaryDirectory(prefix="attempt-", dir=folder) as temporary:
             temporary = Path(temporary)
             for _ in range(1 if saved else args.repairs + 1):
-                seconds = int(deadline - time.monotonic())
-                if lease.settled.is_set() or seconds <= 0:
+                if run.stop.is_set():
+                    raise RunStopped
+                if lease.settled.is_set() or remaining <= 0:
                     break
                 if saved:
                     proof = (folder / "verified" / f"{problem_id}.lean").read_text(encoding="utf-8")
                     summary = ""
                 else:
+                    started = time.monotonic()
                     try:
                         proof, summary = run_model(
-                            root, args.model, temporary, context, seconds,
-                            high_reasoning=args.razonamiento_alto,
+                            root, args.model, temporary, context, remaining,
+                            high_reasoning=args.razonamiento_alto, profile=profile, stop=run.stop,
                         )
                     except CommandTimeout:
                         break
+                    finally:
+                        remaining -= time.monotonic() - started
                 if not proof.strip():
                     entry["summary"] = summary[:1200]
                     break
@@ -433,7 +545,12 @@ def attempt(args, site, root, user, item, folder, journal):
                     context["diagnostic"] = "Archivo demasiado largo o primer import distinto del esqueleto."
                     continue
                 proof = proof.rstrip() + "\n"
-                diagnostic = check_proof(root, relative, proof, temporary)
+                with run.checker_lock:
+                    if run.stop.is_set():
+                        raise RunStopped
+                    if lease.settled.is_set():
+                        break
+                    diagnostic = check_proof(root, relative, proof, temporary, stop=run.stop)
                 if diagnostic:
                     if saved:
                         raise BotError(f"La prueba guardada de {problem_id} ya no supera el verificador.")
@@ -444,24 +561,80 @@ def attempt(args, site, root, user, item, folder, journal):
                 proof_path = result_folder / f"{problem_id}.lean"
                 proof_path.write_text(proof, encoding="utf-8")
                 entry.update(status="verificado", proof=str(proof_path))
-                save_state(folder, journal)
+                run.record(entry)
                 say(f"Lean verificó la prueba. Archivo {proof_path}")
                 lease.reason = "other"
                 if args.create_pr:
-                    lease.beat()
-                    if not lease.settled.is_set() and not pending(problem_id):
-                        url = publish(
-                            root, user, dict(entry, lease=token), proof, temporary,
-                        )
-                        if url:
-                            lease.reason = "submitted"
-                            entry.update(status="enviado", url=url)
-                            save_state(folder, journal)
-                            say(f"PR abierto: {url}")
+                    with run.publish_lock:
+                        if run.stop.is_set():
+                            raise RunStopped
+                        lease.beat()
+                        if not lease.settled.is_set() and not pending(problem_id, stop=run.stop):
+                            url = publish(root, run.user, dict(entry, lease=token), proof, temporary)
+                            if url:
+                                lease.reason = "submitted"
+                                entry.update(status="enviado", url=url)
+                                run.record(entry)
+                                say(f"PR abierto: {url}")
                 return True
-        save_state(folder, journal)
+        run.record(entry)
         say(f"Sin prueba verificada para {problem_id}.")
         return True
+
+
+def remaining_candidates(run):
+    for item in candidates(run.site, run.args.max_difficulty):
+        previous = run.previous(item["id"])
+        status = previous.get("status")
+        if status == "enviado":
+            continue
+        if status == "verificado":
+            if not run.args.create_pr:
+                continue
+        elif previous and time.time() - previous["time"] < COOLDOWN:
+            continue
+        yield item
+
+
+def run_workers(run):
+    profiles = run.args.codex_profiles
+    slots = deque(profiles * run.args.parallel)
+    failed = set()
+    queued = remaining_candidates(run)
+    active = {}
+    attempted = 0
+    say(f"Capacidad: {run.args.parallel} problema(s) por cuenta · {len(slots)} en total.")
+    with ThreadPoolExecutor(max_workers=len(slots)) as pool:
+        try:
+            while slots or active:
+                while slots and (not run.args.attempts or attempted + len(active) < run.args.attempts):
+                    item = next(queued, None)
+                    if item is None:
+                        slots.clear()
+                        break
+                    profile = slots.popleft()
+                    active[pool.submit(attempt, run, item, profile)] = profile
+                if not active:
+                    break
+                done, _ = wait(active, return_when=FIRST_COMPLETED)
+                for task in done:
+                    profile = active.pop(task)
+                    try:
+                        attempted += task.result()
+                    except CodexError as error:
+                        if profile not in failed:
+                            failed.add(profile)
+                            account = profiles.index(profile) + 1
+                            say(f"Cuenta {account} pausada. {error}")
+                    if profile not in failed:
+                        slots.append(profile)
+                slots = deque(profile for profile in slots if profile not in failed)
+        except BaseException:
+            run.stop.set()
+            raise
+    say(f"Problemas intentados en esta ejecución: {attempted}.")
+    if failed:
+        raise BotError(f"Codex presentó un error en {len(failed)} cuenta(s). Revisa los mensajes anteriores.")
 
 
 def options():
@@ -469,13 +642,21 @@ def options():
     sub = parser.add_subparsers(dest="action", required=True)
     listing = sub.add_parser("listar", help="Consulta pública de solo lectura.")
     listing.add_argument("--cantidad", type=int, default=10)
-    run = sub.add_parser("ejecutar", help="Reserva, intenta y verifica pruebas, una por una.")
+    run = sub.add_parser("ejecutar", help="Reserva, intenta y verifica pruebas.")
     run.add_argument("--modelo", dest="model", required=True)
     run.add_argument("--razonamiento-alto", action="store_true", help="Usa el nivel alto de razonamiento de Codex.")
     run.add_argument("--intentos", dest="attempts", type=int, default=1, help="0 para continuar hasta agotar el catálogo.")
     run.add_argument("--minutos", dest="minutes", type=int, default=20, help="Tiempo de Codex por problema.")
     run.add_argument("--reparaciones", dest="repairs", type=int, default=1)
     run.add_argument("--create-pr", action="store_true", help="Publica automáticamente cada prueba verificada.")
+    run.add_argument(
+        "--paralelo", dest="parallel", type=int, choices=range(1, MAX_PARALLEL + 1), default=1,
+        metavar="1–5", help="Problemas simultáneos por cuenta de Codex.",
+    )
+    run.add_argument(
+        "--perfil-codex", dest="codex_profiles", type=Path, action="append", metavar="RUTA",
+        help="Carpeta de una sesión de Codex. Puedes indicar hasta dos perfiles.",
+    )
     for action in (run, sub.add_parser("estado", help="Consulta el historial y el estado de los PR.")):
         action.add_argument("--repo", type=Path, default=Path.cwd(), help="Checkout de Open Math Agents con Lean preparado.")
     for action in (listing, run):
@@ -488,6 +669,11 @@ def options():
         or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", args.model)
     ):
         parser.error("Revisa el nombre del modelo y los límites de ejecución.")
+    if args.action == "ejecutar":
+        profiles = [path.expanduser().resolve() for path in args.codex_profiles or []]
+        if len(profiles) > MAX_PROFILES or len(set(profiles)) != len(profiles):
+            parser.error("Indica hasta dos perfiles de Codex en carpetas distintas.")
+        args.codex_profiles = profiles or [None]
     return args
 
 
@@ -528,22 +714,15 @@ def main():
             fork = gh_json(f"repos/{user['login']}/open-math-agents")
             if (fork.get("parent") or {}).get("full_name", "").lower() != UPSTREAM.lower():
                 raise BotError(f"Crea primero un fork de {UPSTREAM} con gh repo fork.")
-        attempted = 0
-        for item in candidates(site, args.max_difficulty):
-            previous = journal.get(item["id"])
-            if previous:
-                if previous["status"] == "enviado":
-                    continue
-                if previous["status"] == "verificado":
-                    if not args.create_pr:
-                        continue
-                elif time.time() - previous["time"] < COOLDOWN:
-                    continue
-            if attempt(args, site, root, user, item, folder, journal):
-                attempted += 1
-                if args.attempts and attempted >= args.attempts:
-                    break
-        say(f"Problemas intentados en esta ejecución: {attempted}.")
+        for account, profile in enumerate(args.codex_profiles, 1):
+            if profile is not None:
+                status = command(
+                    ["codex", "-c", FILE_CREDENTIALS, "login", "status"],
+                    env=codex_environment(profile), check=False,
+                )
+                if status.returncode:
+                    raise BotError(f"Inicia sesión en Codex para la cuenta {account} ({profile}).")
+        run_workers(Run(args, site, root, user, folder, journal))
 
 
 if __name__ == "__main__":
