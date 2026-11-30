@@ -696,6 +696,10 @@ def git(root, *args, **kwargs):
     return command(["git", *args], root, **kwargs)
 
 
+def reduction_blob(root, reduction):
+    return git(root, "hash-object", "--no-filters", "--", f"reductions/{reduction}.lean").stdout.strip()
+
+
 def publish(root, user, entry, proof, folder):
     handle = user["login"]
     problem_id = entry["id"]
@@ -709,7 +713,10 @@ def publish(root, user, entry, proof, folder):
     if entry.get("reduction"):
         dependency = f"reductions/{entry['reduction']}.lean"
         on_main = git(root, "ls-tree", base, "--", dependency).stdout.strip()
-        if not on_main or git(root, "diff", "--quiet", base, "--", dependency, check=False).returncode:
+        if (
+            not on_main or on_main.split()[2] != entry.get("reduction_blob")
+            or git(root, "diff", "--quiet", base, "--", dependency, check=False).returncode
+        ):
             say(f"{problem_id} · actualiza el checkout para publicar con la reducción de main.")
             return None
     index = dict(os.environ, GIT_INDEX_FILE=str(folder / "publication.index"))
@@ -872,15 +879,25 @@ def take_problem(run, item, *, wait_for_capacity=True):
     raise RunStopped
 
 
-def assignment_signature(assignment):
+def assignment_signature(assignment, *, checked_reduction=None):
     parts = []
     for key in ("skeleton", "disproofSkeleton"):
         text = assignment.get(key)
         lines = text.splitlines() if isinstance(text, str) else ()
         parts.append("\n".join(line for line in lines if line.strip() and not line.lstrip().startswith("--")))
-    statement = assignment["problem"].get("lean")
-    parts.append(statement.strip() if isinstance(statement, str) else "")
+    if checked_reduction is None:
+        statement = assignment["problem"].get("lean")
+        parts.append(statement.strip() if isinstance(statement, str) else "")
+    else:
+        # En un paso, la definición que compila Lean está en la reducción.
+        # La API puede omitir el texto descriptivo de esa misma hipótesis.
+        parts.append(checked_reduction)
     return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()
+
+
+def publication_signature(run, item, assignment):
+    checked_reduction = reduction_blob(run.root, item["reduction"]) if item["kind"] == "step" else None
+    return assignment_signature(assignment, checked_reduction=checked_reduction)
 
 
 def public_assignment(run, item):
@@ -976,7 +993,7 @@ def submit_verified(run, item, entry, proof, folder, signature, lease=None):
                 if current is None:
                     entry["reason"] = "El objetivo dejó de estar disponible para el envío."
                     return
-                if assignment_signature(current) != signature:
+                if publication_signature(run, item, current) != signature:
                     entry["reason"] = "El objetivo cambió. La prueba se volverá a verificar antes del envío."
                     return
             run.activity.phase(problem_id, "Comprobando PR pendientes en GitHub")
@@ -994,7 +1011,7 @@ def submit_verified(run, item, entry, proof, folder, signature, lease=None):
                 if lease.token.startswith("offline-"):
                     entry["reason"] = "El sitio está en modo degradado. La prueba quedó en cola para publicar."
                     return
-                if assignment_signature(assigned) != signature:
+                if publication_signature(run, item, assigned) != signature:
                     entry["reason"] = "El objetivo de la reserva cambió. La prueba se volverá a verificar antes del envío."
                     return
             else:
@@ -1251,6 +1268,7 @@ def attempt(run, item, profile):
                             break
                         progress.show("Lean está verificando la prueba")
                         checking_at = time.monotonic()
+                        checked_reduction = reduction_blob(root, item["reduction"]) if step else None
                         diagnostic = check_proof(
                             root, relative, proof, temporary,
                             proof_type="step" if step else "proof", timeout=lean_timeout, stop=run.stop,
@@ -1298,20 +1316,23 @@ def attempt(run, item, profile):
                 entry.pop("draft", None)
                 entry.pop("unfinished", None)
                 entry.update(status="verificado", target=signature, proof=str(proof_path))
+                if checked_reduction is not None:
+                    entry["reduction_blob"] = checked_reduction
                 run.record(entry)
                 if checkpoint:
                     save_progress(checkpoint, dict(round_record, verdict="verificado"))
                 say(f"Lean verificó la prueba. Archivo {proof_path}")
                 progress.reason = "other"
                 if args.create_pr:
+                    submit_signature = assignment_signature(assigned, checked_reduction=checked_reduction)
                     if late_reservation and run.publisher is not None:
                         run.publisher.submit(
-                            publish_from_disk, run, item, entry.copy(), signature,
+                            publish_from_disk, run, item, entry.copy(), submit_signature,
                             hashlib.sha256(proof.encode()).hexdigest(),
                         )
                     else:
                         submit_verified(
-                            run, item, entry, proof, temporary, signature,
+                            run, item, entry, proof, temporary, submit_signature,
                             lease=None if late_reservation else progress,
                         )
                 return True
