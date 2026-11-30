@@ -53,6 +53,8 @@ python3 tools/lefttosolve-bot/lefttosolve_bot.py estado --repo ../oma-trabajo
 
 El bot reintenta las consultas que fallan temporalmente en GitHub. Si la comprobación sigue fallando, pasa a otro objetivo y conserva cualquier prueba ya verificada para un envío posterior.
 
+Si Codex identifica una publicación que resuelve el objetivo exacto, el bot guarda la referencia en el historial y continúa con otro objetivo. Esos casos aparecen como `omitido` en `estado`.
+
 ## Dos cuentas y cinco problemas por cuenta
 
 Crea las dos carpetas antes de iniciar sesión. Ejecuta los comandos de inicio de sesión uno a la vez y elige una cuenta de ChatGPT distinta en cada uno. Los PR se publican con la cuenta de GitHub activa en `gh`.
