@@ -47,6 +47,8 @@ Usa un identificador de modelo disponible en tu cuenta. `--max-dificultad` permi
 
 Las pruebas verificadas quedan en `../oma-trabajo/.oma/lefttosolve-bot/verified/`. Si activas `--create-pr` en una ejecución posterior, el bot puede recuperar esas pruebas cuando el problema siga disponible y volver a verificarlas antes de publicarlas. El historial excluye los objetivos que ya intentó. Si el verificador de Lean deja una sola meta y Codex identifica un cambio pequeño y concreto, el bot guarda el borrador para retomarlo en otra sesión.
 
+Al preparar la cola, el bot revisa primero las pruebas verificadas pendientes de envío, luego los borradores con una meta pendiente y después los objetivos nuevos. Consulta de nuevo la dificultad y los PR antes de reservar un objetivo recuperado.
+
 Consulta el historial, los motivos registrados para cada intento y el estado de GitHub.
 
 ```bash

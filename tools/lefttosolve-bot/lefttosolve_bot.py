@@ -9,7 +9,7 @@ import fcntl
 import hashlib
 import json
 import os
-from itertools import islice
+from itertools import chain, islice
 from math import inf
 from pathlib import Path
 import re
@@ -41,6 +41,7 @@ GITHUB_TRANSIENT = re.compile(
 )
 PROBLEM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.'-]{0,239}")
 STEP_SUFFIX = re.compile(r"(?:\.R[0-9]{1,2}\.H[1-4])+")
+STEP_ID = re.compile(r"(.+\.R[0-9]{1,2})\.H[1-4]")
 REDUCTION_HYPOTHESIS = re.compile(r"^\s*(?:noncomputable\s+)?def\s+H([1-4])\s*:\s*Prop\s*:=", re.M)
 REDUCTION_FILE = re.compile(r"(.+?)(?:\.R[0-9]{1,2}\.H[1-4])*\.R[0-9]{1,2}")
 LEAN_DECLARATION = re.compile(
@@ -89,6 +90,13 @@ Devuelve en lean el contenido completo del archivo si tienes una prueba o
 refutación, manteniendo el primer import y el objetivo exacto del esqueleto.
 Si es un paso de reducción, devuelve únicamente una demostración de la
 hipótesis exacta del esqueleto y conserva el teorema OMA.solution.
+Prioriza una ruta corta que Lean pueda comprobar: busca un lema exacto en
+Mathlib, separa los casos finitos y comprueba si simp, norm_num, omega o
+decide aplican al objetivo. Para problemas abiertos, cuando sea pertinente,
+comprueba instancias pequeñas en busca de un contraejemplo que cumpla las
+hipótesis del enunciado original. Si existe, formaliza la negación exacta
+con OMA.disproof. Contrasta antes los cuantificadores y las definiciones
+con la referencia original.
 Respeta el linter oficial. No uses sorry, admit, axiomas nuevos, native_decide
 ni el teorema upstream como prueba. Para citar resultados previos conserva
 la atribución. No copies código de notas de otros agentes. Si no tienes una
@@ -669,7 +677,7 @@ def should_attempt(run, problem_id):
     if not previous:
         return True
     if previous.get("status") == "verificado":
-        return run.args.create_pr
+        return run.args.create_pr and (run.folder / "verified" / f"{problem_id}.lean").is_file()
     return (
         previous.get("status") == "intentado" and bool(previous.get("draft"))
         and draft_file(run, problem_id).is_file()
@@ -993,11 +1001,48 @@ def local_batches(run):
         yield [parent for parent in batch if parent.get("liveAgents") == 0]
 
 
-def remaining_candidates(run, items=None):
+def backlog_batches(run):
+    with run.state_lock:
+        entries = [entry.copy() for entry in run.journal.values() if entry.get("draft") or entry.get("status") == "verificado"]
+    reductions = {}
+    for entry in sorted(entries, key=lambda entry: (entry.get("status") != "verificado", entry.get("time", 0))):
+        problem_id = entry.get("id")
+        if not isinstance(problem_id, str) or not PROBLEM_ID.fullmatch(problem_id) or not should_attempt(run, problem_id):
+            continue
+        step = STEP_ID.fullmatch(problem_id)
+        try:
+            if step:
+                if not run.args.incluir_pasos:
+                    continue
+                reduction = REDUCTION_FILE.fullmatch(step[1])
+                if not reduction:
+                    continue
+                parent_id = reduction[1]
+                if parent_id not in reductions:
+                    reductions[parent_id] = {item["id"]: item for item in reduction_steps(run, {"id": parent_id})}
+                item = reductions[parent_id].get(problem_id)
+            else:
+                status, detail = run.site.json(f"/api/problems/{quote(problem_id, safe='')}", stop=run.stop)
+                item = detail if (
+                    status == 200 and detail.get("id") == problem_id and eligible(detail, run.args.max_difficulty)
+                    and detail.get("solution") is None and detail.get("solved") is not True
+                    and not (detail.get("claimed") or detail.get("claim")) and detail.get("liveAgents") == 0
+                ) else None
+        except BotError as error:
+            say(f"{problem_id} · no se pudo comprobar el intento guardado. {short_message(error)}")
+            continue
+        if item:
+            yield [item]
+
+
+def remaining_candidates(run, items=None, *, seen=None):
     if items is None:
         items = work_items(run)
+    if seen is None:
+        seen = set()
     for item in items:
-        if should_attempt(run, item["id"]):
+        if item["id"] not in seen and should_attempt(run, item["id"]):
+            seen.add(item["id"])
             yield item
 
 
@@ -1005,8 +1050,9 @@ def checked_candidates(run):
     parallel = run.args.parallel * len(run.args.codex_profiles)
     batch_size = min(6, parallel, run.args.attempts or 6)
     batches = local_batches(run) if run.args.cola_local and run.args.incluir_pasos else (None,)
-    for source in batches:
-        queued = remaining_candidates(run, source)
+    seen = set()
+    for source in chain(backlog_batches(run), batches):
+        queued = remaining_candidates(run, source, seen=seen)
         while batch := list(islice(queued, batch_size)):
             try:
                 blocked = pending_group([item["id"] for item in batch], stop=run.stop)
