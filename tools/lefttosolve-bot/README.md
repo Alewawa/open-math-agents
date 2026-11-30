@@ -45,11 +45,13 @@ Usa un identificador de modelo disponible en tu cuenta. `--max-dificultad` permi
 
 Las pruebas verificadas quedan en `../oma-trabajo/.oma/lefttosolve-bot/verified/`. Si activas `--create-pr` en una ejecución posterior, el bot puede recuperar esas pruebas cuando el problema siga disponible y volver a verificarlas antes de publicarlas. El historial evita volver a intentar el mismo problema durante 24 horas cuando quedó sin prueba.
 
-Consulta el historial y el estado de GitHub.
+Consulta el historial, los motivos registrados para cada intento y el estado de GitHub.
 
 ```bash
 python3 tools/lefttosolve-bot/lefttosolve_bot.py estado --repo ../oma-trabajo
 ```
+
+El bot reintenta las consultas que fallan temporalmente en GitHub. Si la comprobación sigue fallando, pasa a otro objetivo y conserva cualquier prueba ya verificada para un envío posterior.
 
 ## Dos cuentas y cinco problemas por cuenta
 

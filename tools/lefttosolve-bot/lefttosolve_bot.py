@@ -29,6 +29,13 @@ COOLDOWN = 24 * 3600
 MAX_PARALLEL = 5
 MAX_PROFILES = 2
 FILE_CREDENTIALS = 'cli_auth_credentials_store="file"'
+GITHUB_RETRY_DELAYS = (5, 15, 30)
+GITHUB_TRANSIENT = re.compile(
+    r"\b(?:HTTP(?:/[\d.]+)? (?:408|429|5\d\d)|(?:returned error|status code):? (?:408|429|5\d\d))\b"
+    r"|\brate limit\b|i/o timeout|TLS handshake timeout|connection reset|connection refused"
+    r"|temporary failure|could not resolve host",
+    re.IGNORECASE,
+)
 PROBLEM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.'-]{0,239}")
 STEP_SUFFIX = re.compile(r"(?:\.R[0-9]{1,2}\.H[1-4])+")
 LEASE_ID = re.compile(r"[A-Za-z0-9_-]{1,200}")
@@ -78,12 +85,21 @@ class CodexError(BotError):
     pass
 
 
+class GitHubUnavailable(BotError):
+    pass
+
+
 class RunStopped(Exception):
     pass
 
 
 def say(message):
     print(message, flush=True)
+
+
+def short_message(value, limit=240):
+    printable = "".join(character for character in str(value or "") if character.isprintable() or character.isspace())
+    return " ".join(printable.split())[:limit]
 
 
 def stop_process(process):
@@ -260,15 +276,34 @@ def reduction_steps(run, parent):
 
 
 def gh_json(endpoint, *args, cwd=None, stop=None):
-    response = command(["gh", "api", endpoint, *args], cwd, timeout=50, stop=stop)
-    try:
-        return json.loads(response.stdout)
-    except ValueError as error:
-        raise BotError("GitHub devolvió una respuesta inesperada.") from error
+    for delay in (*GITHUB_RETRY_DELAYS, None):
+        if endpoint == "search/issues":
+            github_search.wait(stop)
+        try:
+            response = command(["gh", "api", endpoint, *args], cwd, timeout=50, check=False, stop=stop)
+        except CommandTimeout:
+            issue = "GitHub tardó demasiado en responder"
+        else:
+            if response.returncode == 0:
+                try:
+                    return json.loads(response.stdout)
+                except ValueError as error:
+                    raise BotError("GitHub devolvió una respuesta inesperada.") from error
+            issue = short_message(response.stderr or response.stdout) or f"código de salida {response.returncode}"
+            if not GITHUB_TRANSIENT.search(issue):
+                raise BotError(f"gh api falló. {issue}")
+        if delay is None:
+            raise GitHubUnavailable(f"GitHub sigue sin responder tras varios intentos. {issue}")
+        if "429" in issue or "rate limit" in issue.lower():
+            delay = max(delay, 60)
+        say(f"GitHub · {issue}. Reintento en {delay} s.")
+        if stop is None:
+            time.sleep(delay)
+        elif stop.wait(delay):
+            raise RunStopped
 
 
 def pending(problem_id, *, stop=None):
-    github_search.wait(stop)
     search = gh_json(
         "search/issues", "--method", "GET", "-F", "per_page=100",
         "-F", "advanced_search=true", "-f",
@@ -472,23 +507,31 @@ def publish(root, user, entry, proof, folder):
         f"Problem: {SITE}/p/{quote(problem_id, safe='')}\n"
         "Checked locally using the upstream Lean checker."
     )
-    result = command([
-        "gh", "pr", "create", "--repo", UPSTREAM, "--base", "main",
-        "--head", f"{handle}:{branch}", "--title", problem_id, "--body", body,
-    ], root, timeout=90, check=False)
-    urls = re.findall(r"https://github\.com/" + re.escape(UPSTREAM) + r"/pull/\d+", result.stdout)
-    if result.returncode == 0 and urls:
-        return urls[-1]
+    try:
+        result = command([
+            "gh", "pr", "create", "--repo", UPSTREAM, "--base", "main",
+            "--head", f"{handle}:{branch}", "--title", problem_id, "--body", body,
+        ], root, timeout=90, check=False)
+    except CommandTimeout:
+        issue = "GitHub agotó el tiempo para crear el PR."
+        transient = True
+    else:
+        urls = re.findall(r"https://github\.com/" + re.escape(UPSTREAM) + r"/pull/\d+", result.stdout)
+        if result.returncode == 0 and urls:
+            return urls[-1]
+        issue = short_message(result.stderr or result.stdout)
+        transient = bool(GITHUB_TRANSIENT.search(issue))
+    # Si GitHub recibió la solicitud antes de devolver el error, recupera el PR por su rama.
     existing = gh_json(
         f"repos/{UPSTREAM}/pulls", "--method", "GET",
-        "-f", f"head={handle}:{branch}", "-f", "base=main", "-f", "state=open",
+        "-f", f"head={handle}:{branch}", "-f", "base=main", "-f", "state=all",
     )
     if len(existing) == 1 and existing[0]["title"] == problem_id:
         return existing[0]["html_url"]
-    raise BotError(
-        f"GitHub no confirmó la apertura del PR. La rama está en {handle}:{branch}. "
-        + result.stderr.strip()[-1000:]
-    )
+    message = f"GitHub no confirmó la apertura del PR. La rama está en {handle}:{branch}. {issue}"
+    if transient:
+        raise GitHubUnavailable(message)
+    raise BotError(message)
 
 
 @dataclass
@@ -535,7 +578,11 @@ def take_problem(run, item):
 def attempt(run, item, profile):
     args, site, root, folder = run.args, run.site, run.root, run.folder
     problem_id = item["id"]
-    if pending(problem_id, stop=run.stop):
+    try:
+        if pending(problem_id, stop=run.stop):
+            return False
+    except GitHubUnavailable as error:
+        say(f"{problem_id} · intento omitido porque GitHub no confirmó si había un PR. {error}")
         return False
     status, assigned = take_problem(run, item)
     if status in (404, 409):
@@ -585,13 +632,18 @@ def attempt(run, item, profile):
             "brief": brief[:42000],
         }
         remaining = args.minutes * 60
-        lease.reason = "out_of_time"
+        reason = ""
         with tempfile.TemporaryDirectory(prefix="attempt-", dir=folder) as temporary:
             temporary = Path(temporary)
             for _ in range(1 if saved else args.repairs + 1):
                 if run.stop.is_set():
                     raise RunStopped
-                if lease.settled.is_set() or remaining <= 0:
+                if lease.settled.is_set():
+                    reason = "Left to Solve dio por cerrado el objetivo."
+                    break
+                if remaining <= 0:
+                    reason = "Se agotó el tiempo de Codex."
+                    lease.reason = "out_of_time"
                     break
                 if saved:
                     proof = (folder / "verified" / f"{problem_id}.lean").read_text(encoding="utf-8")
@@ -605,14 +657,19 @@ def attempt(run, item, profile):
                             high_reasoning=args.razonamiento_alto, profile=profile, stop=run.stop,
                         )
                     except CommandTimeout:
+                        reason = "Se agotó el tiempo de Codex."
+                        lease.reason = "out_of_time"
                         break
                     finally:
                         remaining -= time.monotonic() - started
                 if not proof.strip():
-                    entry["summary"] = summary[:1200]
+                    entry["summary"] = short_message(summary, 1200)
+                    reason = reason or "Codex terminó sin entregar una prueba completa."
                     break
                 if len(proof.encode()) > 200_000 or proof.splitlines()[0] != skeleton.splitlines()[0]:
-                    context["diagnostic"] = "Archivo demasiado largo o primer import distinto del esqueleto."
+                    reason = "El archivo excede el tamaño permitido o cambió el primer import del esqueleto."
+                    context["diagnostic"] = reason
+                    lease.reason = "does_not_elaborate"
                     continue
                 proof = proof.rstrip() + "\n"
                 lease.show("Prueba en cola para Lean")
@@ -620,6 +677,7 @@ def attempt(run, item, profile):
                     if run.stop.is_set():
                         raise RunStopped
                     if lease.settled.is_set():
+                        reason = "Left to Solve dio por cerrado el objetivo."
                         break
                     lease.show("Lean está verificando la prueba")
                     diagnostic = check_proof(
@@ -630,11 +688,19 @@ def attempt(run, item, profile):
                     if saved:
                         raise BotError(f"La prueba guardada de {problem_id} ya no supera el verificador.")
                     context.update(previous_proof=proof, diagnostic=diagnostic)
+                    detail = short_message(diagnostic.get("reason"))
+                    excerpt = short_message(diagnostic.get("log"), 160)
+                    reason = f"Lean rechazó la prueba. {detail}"
+                    if excerpt:
+                        reason = f"{reason} {excerpt}"
+                    lease.reason = "does_not_elaborate"
+                    lease.show(reason)
                     continue
                 result_folder = folder / "verified"
                 result_folder.mkdir(exist_ok=True)
                 proof_path = result_folder / f"{problem_id}.lean"
                 proof_path.write_text(proof, encoding="utf-8")
+                entry.pop("reason", None)
                 entry.update(status="verificado", proof=str(proof_path))
                 run.record(entry)
                 say(f"Lean verificó la prueba. Archivo {proof_path}")
@@ -645,16 +711,30 @@ def attempt(run, item, profile):
                         if run.stop.is_set():
                             raise RunStopped
                         lease.beat()
-                        if not lease.settled.is_set() and not pending(problem_id, stop=run.stop):
-                            url = publish(root, run.user, dict(entry, lease=token), proof, temporary)
-                            if url:
-                                lease.reason = "submitted"
-                                entry.update(status="enviado", url=url)
-                                run.record(entry)
-                                say(f"PR abierto: {url}")
+                        try:
+                            if lease.settled.is_set():
+                                entry["reason"] = "Left to Solve dio por cerrado el objetivo antes del envío."
+                            elif pending(problem_id, stop=run.stop):
+                                entry["reason"] = "Hay un PR de prueba pendiente para este objetivo."
+                            else:
+                                url = publish(root, run.user, dict(entry, lease=token), proof, temporary)
+                                if url:
+                                    lease.reason = "submitted"
+                                    entry.update(status="enviado", url=url)
+                                    say(f"PR abierto: {url}")
+                        except BotError as error:
+                            if not isinstance(error, (GitHubUnavailable, CommandTimeout)) and not GITHUB_TRANSIENT.search(str(error)):
+                                raise
+                            entry["reason"] = f"Publicación pendiente por un fallo temporal. {short_message(error)}"
+                        run.record(entry)
+                        if entry.get("reason"):
+                            say(f"{problem_id} · {entry['reason']} Prueba guardada.")
                 return True
+        entry["reason"] = reason
         run.record(entry)
-        say(f"Sin prueba verificada para {problem_id}.")
+        note = short_message(entry.get("summary")) if args.progreso else ""
+        message = f"Sin prueba verificada para {problem_id}. {reason}"
+        say(f"{message} {note}".rstrip())
         return True
 
 
@@ -794,6 +874,9 @@ def main():
         if args.action == "estado":
             for entry in journal.values():
                 line = f"{entry['id']} · {entry['status']}"
+                for key in ("reason", "summary"):
+                    if entry.get(key):
+                        line += f" · {short_message(entry[key])}"
                 if entry.get("url"):
                     view = command(["gh", "pr", "view", entry["url"], "--json", "state", "--jq", ".state"])
                     line += f" · {view.stdout.strip()} · {entry['url']}"
