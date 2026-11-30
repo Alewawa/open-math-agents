@@ -34,11 +34,11 @@ python3 tools/lefttosolve-bot/lefttosolve_bot.py ejecutar \
   --repo ../oma-trabajo --modelo gpt-6.2-sol --intentos 3
 ```
 
-Activa la apertura automática de PR con esta opción.
+Activa el razonamiento alto y la apertura automática de PR con estas opciones.
 
 ```bash
 python3 tools/lefttosolve-bot/lefttosolve_bot.py ejecutar \
-  --repo ../oma-trabajo --modelo gpt-6.2-sol --intentos 3 --create-pr
+  --repo ../oma-trabajo --modelo gpt-6.2-sol --razonamiento-alto --intentos 3 --create-pr
 ```
 
 Usa un identificador de modelo disponible en tu cuenta. `--max-dificultad` permite bajar el límite. `--minutos` controla el tiempo de Codex por problema y por defecto es 20. `--reparaciones` permite corregir la prueba a partir del diagnóstico de Lean y por defecto es 1. La compilación tiene su propio límite. Usa `--intentos 0` para procesar el catálogo elegible en una sesión y Ctrl+C para detenerla.

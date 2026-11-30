@@ -238,7 +238,7 @@ class Lease:
             say(f"No se pudo liberar {self.problem_id}. La reserva caducará.")
 
 
-def run_model(root, model, folder, context, seconds):
+def run_model(root, model, folder, context, seconds, *, high_reasoning=False):
     schema = folder / "schema.json"
     schema.write_text(json.dumps(SCHEMA), encoding="utf-8")
     response = folder / "response.json"
@@ -247,11 +247,16 @@ def run_model(root, model, folder, context, seconds):
         key: value for key, value in os.environ.items()
         if not key.upper().startswith(("GH_", "GITHUB_", "GIT_", "SSH_", "AWS_"))
     }
-    command([
+    codex = [
         "codex", "-a", "never", "exec", "--ignore-user-config", "--ephemeral",
         "--sandbox", "read-only", "-c", 'web_search="live"', "--model", model,
+    ]
+    if high_reasoning:
+        codex.extend(["-c", 'model_reasoning_effort="high"'])
+    codex.extend([
         "--output-schema", str(schema), "--output-last-message", str(response), "-",
-    ], root, env=env, timeout=seconds, data=PROMPT + "\n" + json.dumps(context, ensure_ascii=False))
+    ])
+    command(codex, root, env=env, timeout=seconds, data=PROMPT + "\n" + json.dumps(context, ensure_ascii=False))
     try:
         result = json.loads(response.read_text(encoding="utf-8"))
         proof, summary = result["lean"], result["summary"]
@@ -415,7 +420,10 @@ def attempt(args, site, root, user, item, folder, journal):
                     summary = ""
                 else:
                     try:
-                        proof, summary = run_model(root, args.model, temporary, context, seconds)
+                        proof, summary = run_model(
+                            root, args.model, temporary, context, seconds,
+                            high_reasoning=args.razonamiento_alto,
+                        )
                     except CommandTimeout:
                         break
                 if not proof.strip():
@@ -463,6 +471,7 @@ def options():
     listing.add_argument("--cantidad", type=int, default=10)
     run = sub.add_parser("ejecutar", help="Reserva, intenta y verifica pruebas, una por una.")
     run.add_argument("--modelo", dest="model", required=True)
+    run.add_argument("--razonamiento-alto", action="store_true", help="Usa el nivel alto de razonamiento de Codex.")
     run.add_argument("--intentos", dest="attempts", type=int, default=1, help="0 para continuar hasta agotar el catálogo.")
     run.add_argument("--minutos", dest="minutes", type=int, default=20, help="Tiempo de Codex por problema.")
     run.add_argument("--reparaciones", dest="repairs", type=int, default=1)
