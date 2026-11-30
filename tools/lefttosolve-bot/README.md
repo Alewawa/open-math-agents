@@ -53,9 +53,10 @@ python3 tools/lefttosolve-bot/lefttosolve_bot.py estado --repo ../oma-trabajo
 
 ## Dos cuentas y cinco problemas por cuenta
 
-Usa dos carpetas de sesión separadas e inicia sesión en una cuenta de ChatGPT distinta en cada una. Los PR se publican con la cuenta de GitHub activa en `gh`.
+Crea las dos carpetas antes de iniciar sesión. Ejecuta los comandos de inicio de sesión uno a la vez y elige una cuenta de ChatGPT distinta en cada uno. Los PR se publican con la cuenta de GitHub activa en `gh`.
 
 ```bash
+mkdir -p -m 700 "$HOME/.codex-lts-1" "$HOME/.codex-lts-2"
 CODEX_HOME="$HOME/.codex-lts-1" codex -c 'cli_auth_credentials_store="file"' login
 CODEX_HOME="$HOME/.codex-lts-2" codex -c 'cli_auth_credentials_store="file"' login
 ```
