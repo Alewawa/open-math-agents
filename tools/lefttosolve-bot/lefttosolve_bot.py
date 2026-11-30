@@ -36,7 +36,7 @@ GITHUB_RETRY_DELAYS = (5, 15, 30)
 GITHUB_TRANSIENT = re.compile(
     r"\b(?:HTTP(?:/[\d.]+)? (?:408|429|5\d\d)|(?:returned error|status code):? (?:408|429|5\d\d))\b"
     r"|\brate limit\b|i/o timeout|TLS handshake timeout|connection reset|connection refused"
-    r"|temporary failure|could not resolve host",
+    r"|temporary failure|could not resolve host|unexpected (?:end of JSON input|EOF)",
     re.IGNORECASE,
 )
 PROBLEM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.'-]{0,239}")
@@ -345,14 +345,18 @@ def gh_json(endpoint, *args, cwd=None, stop=None):
         except CommandTimeout:
             issue = "GitHub tardó demasiado en responder"
         else:
-            if response.returncode == 0:
+            if response.returncode:
+                issue = short_message(response.stderr or response.stdout) or f"código de salida {response.returncode}"
+                if not GITHUB_TRANSIENT.search(issue):
+                    raise BotError(f"gh api falló. {issue}")
+            else:
                 try:
-                    return json.loads(response.stdout)
-                except ValueError as error:
-                    raise BotError("GitHub devolvió una respuesta inesperada.") from error
-            issue = short_message(response.stderr or response.stdout) or f"código de salida {response.returncode}"
-            if not GITHUB_TRANSIENT.search(issue):
-                raise BotError(f"gh api falló. {issue}")
+                    payload = json.loads(response.stdout)
+                except ValueError:
+                    payload = None
+                if isinstance(payload, (dict, list)):
+                    return payload
+                issue = "GitHub devolvió una respuesta JSON vacía o incompleta"
         if delay is None:
             raise GitHubUnavailable(f"GitHub sigue sin responder tras varios intentos. {issue}")
         if "429" in issue or "rate limit" in issue.lower():
