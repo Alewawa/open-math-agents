@@ -56,6 +56,21 @@ LEAN_ERROR = re.compile(r"^.*?:[0-9]+:[0-9]+: error: (.*)$", re.M)
 LEASE_ID = re.compile(r"[A-Za-z0-9_-]{1,200}")
 BRIEF_SECTION = re.compile(r"^== ([^\n]+?)(?:[ \t]+=+)?[ \t]*$", re.M)
 
+# El reloj local lo controla command() para el chequeo completo, incluida la compilación del módulo.
+# El script oficial conserva su linter, el chequeo del objetivo y la auditoría de axiomas.
+LEAN_CHECK_WRAPPER = """
+timeout() {
+    case "${2-} ${3-} ${4-}" in
+        'lake build '*|'lake env lean')
+            shift
+            "$@"
+            ;;
+        *) command timeout "$@" ;;
+    esac
+}
+source "$0"
+"""
+
 SCHEMA = {
     "type": "object",
     "properties": {
@@ -180,18 +195,18 @@ def command(args, cwd=None, *, data=None, env=None, timeout=60, check=True, stop
                 args, cwd=cwd, env=env, text=True, encoding="utf-8", start_new_session=True,
                 stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             ))
-            deadline = time.monotonic() + timeout
+            deadline = None if timeout is None else time.monotonic() + timeout
             try:
                 while True:
                     if stop is not None and stop.is_set():
                         raise RunStopped
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
+                    remaining = None if deadline is None else deadline - time.monotonic()
+                    if remaining is not None and remaining <= 0:
                         raise CommandTimeout(f"{args[0]} superó su límite de tiempo.")
+                    if stop is not None and (remaining is None or remaining > 1):
+                        remaining = 1
                     try:
-                        stdout, stderr = process.communicate(
-                            timeout=remaining if stop is None else min(remaining, 1),
-                        )
+                        stdout, stderr = process.communicate(timeout=remaining)
                         break
                     except subprocess.TimeoutExpired:
                         continue
@@ -647,7 +662,7 @@ def run_model(
     return proof, summary, published_reference(publication), short_message(next_step, 1200)
 
 
-def check_proof(root, relative, proof, folder, *, proof_type="proof", stop=None):
+def check_proof(root, relative, proof, folder, *, proof_type="proof", timeout=None, stop=None):
     path = root / relative
     path.parent.mkdir(exist_ok=True)
     verdict_file = folder / "verdict.json"
@@ -657,8 +672,8 @@ def check_proof(root, relative, proof, folder, *, proof_type="proof", stop=None)
         output.write(proof)
     try:
         checked = command(
-            ["bash", "tools/check.sh", relative, str(verdict_file)],
-            root, timeout=3200, check=False, stop=stop,
+            ["bash", "-c", LEAN_CHECK_WRAPPER, "tools/check.sh", relative, str(verdict_file)],
+            root, timeout=timeout, check=False, stop=stop,
         )
         try:
             verdict = json.loads(verdict_file.read_text(encoding="utf-8"))
@@ -1132,6 +1147,7 @@ def attempt(run, item, profile):
         elif history:
             progress.show("Avances de rondas anteriores recuperados")
         remaining = args.minutes * 60
+        lean_timeout = getattr(args, "lean_minutes", 0) * 60 or None
         reason = ""
         checked_proofs = set()
         with tempfile.TemporaryDirectory(prefix="attempt-", dir=folder) as temporary:
@@ -1226,18 +1242,29 @@ def attempt(run, item, profile):
                     break
                 progress.show("Prueba en cola para Lean")
                 queued_at = time.monotonic()
-                with run.checker_lock:
-                    if run.stop.is_set():
-                        raise RunStopped
-                    if progress.settled.is_set():
-                        reason = "Left to Solve dio por cerrado el objetivo."
-                        break
-                    progress.show("Lean está verificando la prueba")
-                    checking_at = time.monotonic()
-                    diagnostic = check_proof(
-                        root, relative, proof, temporary,
-                        proof_type="step" if step else "proof", stop=run.stop,
-                    )
+                try:
+                    with run.checker_lock:
+                        if run.stop.is_set():
+                            raise RunStopped
+                        if progress.settled.is_set():
+                            reason = "Left to Solve dio por cerrado el objetivo."
+                            break
+                        progress.show("Lean está verificando la prueba")
+                        checking_at = time.monotonic()
+                        diagnostic = check_proof(
+                            root, relative, proof, temporary,
+                            proof_type="step" if step else "proof", timeout=lean_timeout, stop=run.stop,
+                        )
+                except CommandTimeout:
+                    reason = "Lean alcanzó el límite local de tiempo. Candidato guardado para volver a verificar."
+                    if checkpoint:
+                        save_progress(checkpoint, dict(round_record, diagnostic={"reason": reason}))
+                        entry["unfinished"] = True
+                    entry["reason"] = reason
+                    run.record(entry)
+                    progress.reason = "out_of_time"
+                    progress.show(reason)
+                    return True
                 if args.progreso:
                     progress.show(
                         f"Lean terminó · espera {checking_at - queued_at:.1f} s · "
@@ -1529,6 +1556,10 @@ def options():
     run.add_argument("--intentos", dest="attempts", type=int, default=1, help="0 para continuar hasta agotar el catálogo.")
     run.add_argument("--minutos", dest="minutes", type=int, default=20, help="Tiempo de Codex por problema.")
     run.add_argument(
+        "--minutos-lean", dest="lean_minutes", type=int, default=0,
+        help="Límite en minutos para cada verificación local de Lean. 0 permite que termine a su ritmo.",
+    )
+    run.add_argument(
         "--reparaciones", dest="repairs", type=int, default=2,
         help="Máximo de rondas adicionales para probar otra estrategia o corregir el candidato.",
     )
@@ -1568,7 +1599,7 @@ def options():
     if args.action == "panel" and not 1 <= args.port <= 65535:
         parser.error("--puerto debe estar entre 1 y 65535.")
     if args.action == "ejecutar" and (
-        args.attempts < 0 or args.minutes < 1 or args.repairs < 0
+        args.attempts < 0 or args.minutes < 1 or args.lean_minutes < 0 or args.repairs < 0
         or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", args.model)
     ):
         parser.error("Revisa el nombre del modelo y los límites de ejecución.")
