@@ -36,6 +36,7 @@ FILE_CREDENTIALS = 'cli_auth_credentials_store="file"'
 SITE_RETRY_DELAYS = (3, 10, 25)
 SITE_TRANSIENT_CURL = {5, 6, 7, 16, 18, 28, 35, 52, 55, 56, 92}
 GITHUB_RETRY_DELAYS = (5, 15, 30)
+GITHUB_PUBLICATION_COOLDOWN = 60
 GITHUB_TRANSIENT = re.compile(
     r"\b(?:HTTP(?:/[\d.]+)? (?:408|429|5\d\d)|(?:returned error|status code):? (?:408|429|5\d\d))\b"
     r"|\brate limit\b|i/o timeout|TLS handshake timeout|connection reset|connection refused"
@@ -430,10 +431,15 @@ def pending_group(problem_ids, *, stop=None):
         "-F", "advanced_search=true", "-f",
         f"q=repo:{UPSTREAM} is:pr is:open base:main in:title {selector}", stop=stop,
     )
+    if (
+        not isinstance(search, dict) or not isinstance(search.get("items"), list)
+        or type(search.get("incomplete_results")) is not bool or type(search.get("total_count")) is not int
+    ):
+        raise GitHubUnavailable("GitHub devolvió una búsqueda de PR incompleta.")
     items = search["items"]
     if search["incomplete_results"] or search["total_count"] > len(items):
         if len(problem_ids) == 1:
-            return set(problem_ids)
+            raise GitHubUnavailable("GitHub no pudo confirmar los PR de este objetivo.")
         return {problem_id for problem_id in problem_ids if pending(problem_id, stop=stop)}
     patterns = {
         problem_id: re.compile(r"(?<![A-Za-z0-9_.-])" + re.escape(problem_id) + r"(?![A-Za-z0-9_.-])", re.I)
@@ -441,10 +447,17 @@ def pending_group(problem_ids, *, stop=None):
     }
     found = set()
     for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("title"), str) or type(item.get("number")) is not int:
+            raise GitHubUnavailable("GitHub devolvió un resultado de búsqueda de PR incompleto.")
         matches = [problem_id for problem_id in patterns.keys() - found if patterns[problem_id].search(item["title"])]
         if not matches:
             continue
         files = gh_json(f"repos/{UPSTREAM}/pulls/{item['number']}/files?per_page=100", stop=stop)
+        if not isinstance(files, list) or any(
+            not isinstance(file, dict) or not isinstance(file.get("filename"), str) or not isinstance(file.get("status"), str)
+            for file in files
+        ):
+            raise GitHubUnavailable("GitHub devolvió una lista de archivos de PR incompleta.")
         if len(files) == 100:
             found.update(matches)
         else:
@@ -457,6 +470,19 @@ def pending_group(problem_ids, *, stop=None):
 
 def pending(problem_id, *, stop=None):
     return problem_id in pending_group([problem_id], stop=stop)
+
+
+def github_account(*, create_pr, stop=None):
+    user = gh_json("user", stop=stop)
+    if not isinstance(user, dict) or not user.get("login") or (create_pr and type(user.get("id")) is not int):
+        raise GitHubUnavailable("GitHub devolvió una cuenta incompleta.")
+    if create_pr:
+        fork = gh_json(f"repos/{user['login']}/open-math-agents", stop=stop)
+        if not isinstance(fork, dict):
+            raise GitHubUnavailable("GitHub devolvió una respuesta incompleta para el fork.")
+        if (fork.get("parent") or {}).get("full_name", "").lower() != UPSTREAM.lower():
+            raise BotError(f"Crea primero un fork de {UPSTREAM} con gh repo fork.")
+    return user
 
 
 class ProblemProgress:
@@ -741,6 +767,7 @@ class Run:
     stop: threading.Event = field(default_factory=threading.Event)
     discovery_stop: threading.Event = field(default_factory=threading.Event, init=False)
     publisher: ThreadPoolExecutor | None = field(default=None, init=False)
+    github_retry_at: float = field(default=0, init=False)
     activity: Activity = field(init=False)
 
     def __post_init__(self):
@@ -844,9 +871,11 @@ def assignment_signature(assignment):
 def public_assignment(run, item):
     problem_id = item["id"]
     run.activity.phase(problem_id, "Consultando el objetivo público")
+    handle = run.user.get("login")
     try:
         status, detail = run.site.json(
-            f"/api/problems/{quote(problem_id, safe='')}", handle=run.user["login"], stop=run.stop,
+            f"/api/problems/{quote(problem_id, safe='')}", stop=run.stop,
+            **({"handle": handle} if handle else {}),
         )
     except SiteUnavailable as error:
         say(f"{problem_id} · objetivo aplazado. {error}")
@@ -918,15 +947,16 @@ def reserve(run, item, *, wait_for_capacity=True):
 
 def submit_verified(run, item, entry, proof, folder, signature, lease=None):
     problem_id = item["id"]
+    late_reservation = lease is None
     run.activity.phase(problem_id, "Preparando la publicación en GitHub")
     with run.publish_lock, ExitStack() as stack:
         if run.stop.is_set():
             raise RunStopped
         try:
-            if pending(problem_id, stop=run.stop):
-                entry["reason"] = "Hay un PR de prueba pendiente para este objetivo."
-                return
-            if lease is None:
+            if late_reservation:
+                if time.monotonic() < run.github_retry_at:
+                    entry["reason"] = "Envío aplazado mientras se recupera GitHub."
+                    return
                 current = public_assignment(run, item)
                 if current is None:
                     entry["reason"] = "El objetivo dejó de estar disponible para el envío."
@@ -934,6 +964,13 @@ def submit_verified(run, item, entry, proof, folder, signature, lease=None):
                 if assignment_signature(current) != signature:
                     entry["reason"] = "El objetivo cambió. La prueba se volverá a verificar antes del envío."
                     return
+            run.activity.phase(problem_id, "Comprobando PR pendientes en GitHub")
+            if pending(problem_id, stop=run.stop):
+                entry["reason"] = "Hay un PR de prueba pendiente para este objetivo."
+                return
+            if late_reservation:
+                if not run.user:
+                    run.user = github_account(create_pr=True, stop=run.stop)
                 reservation = stack.enter_context(reserve(run, item, wait_for_capacity=False))
                 if reservation is None:
                     entry["reason"] = "Prueba en cola para publicar cuando haya una reserva disponible."
@@ -958,6 +995,8 @@ def submit_verified(run, item, entry, proof, folder, signature, lease=None):
         except BotError as error:
             if not isinstance(error, (GitHubUnavailable, CommandTimeout)) and not GITHUB_TRANSIENT.search(str(error)):
                 raise
+            if late_reservation:
+                run.github_retry_at = time.monotonic() + GITHUB_PUBLICATION_COOLDOWN
             entry["reason"] = f"Publicación pendiente por un fallo temporal. {short_message(error)}"
         finally:
             run.record(entry)
@@ -991,13 +1030,14 @@ def publish_from_disk(run, item, entry, signature, digest):
 def attempt(run, item, profile):
     args, site, root, folder = run.args, run.site, run.root, run.folder
     problem_id = item["id"]
-    try:
-        if not item.get("pr_checked") and pending(problem_id, stop=run.stop):
-            return False
-    except GitHubUnavailable as error:
-        say(f"{problem_id} · intento omitido porque GitHub no confirmó si había un PR. {error}")
-        return False
     late_reservation = getattr(args, "reservar_al_verificar", False)
+    if not late_reservation and not item.get("pr_checked"):
+        try:
+            if pending(problem_id, stop=run.stop):
+                return False
+        except GitHubUnavailable as error:
+            say(f"{problem_id} · intento omitido porque GitHub no confirmó si había un PR. {error}")
+            return False
     with ExitStack() as stack:
         if late_reservation:
             assigned = public_assignment(run, item)
@@ -1383,6 +1423,9 @@ def checked_candidates(run):
     seen = set()
     for source in chain(backlog_batches(run), batches):
         queued = remaining_candidates(run, source, seen=seen)
+        if getattr(run.args, "reservar_al_verificar", False):
+            yield from queued
+            continue
         while batch := list(islice(queued, batch_size)):
             try:
                 blocked = pending_group([item["id"] for item in batch], stop=run.discovery_stop)
@@ -1416,6 +1459,8 @@ def run_workers(run):
     say(f"Capacidad: {run.args.parallel} problema(s) por cuenta · {capacity} en total.")
     if late_reservation:
         say("Verificación local antes de reservar.")
+        if run.args.create_pr:
+            say("GitHub se comprobará al publicar una prueba verificada.")
     if run.args.modo_rapido:
         say("Modo rápido solicitado para las sesiones de Codex.")
     with ExitStack() as stack:
@@ -1581,11 +1626,7 @@ def main():
                     line += f" · {view.stdout.strip()} · {entry['url']}"
                 say(line)
             return
-        user = gh_json("user")
-        if args.create_pr:
-            fork = gh_json(f"repos/{user['login']}/open-math-agents")
-            if (fork.get("parent") or {}).get("full_name", "").lower() != UPSTREAM.lower():
-                raise BotError(f"Crea primero un fork de {UPSTREAM} con gh repo fork.")
+        user = {} if args.reservar_al_verificar else github_account(create_pr=args.create_pr)
         for account, profile in enumerate(args.codex_profiles, 1):
             if profile is not None:
                 status = command(

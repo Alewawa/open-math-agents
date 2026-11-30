@@ -56,7 +56,7 @@ python3 tools/lefttosolve-bot/lefttosolve_bot.py estado --repo ../oma-trabajo
 ```
 
 El bot reintenta las lecturas que fallan temporalmente en GitHub y Left to Solve. Si el catálogo sigue caído, espera y vuelve a consultar la misma página. Si una reserva queda sin confirmar o una ficha sigue sin cargar, pasa a otro objetivo y los intentos en curso continúan. Si falla el envío de un PR por un error temporal, conserva la prueba verificada para otro intento de publicación.
-Para buscar trabajo, agrupa hasta seis objetivos en cada búsqueda de PR y consulta las reducciones que aún pueden aportar pasos. La primera ronda de cada objetivo nuevo recibe ejemplos públicos de técnicas de cinco de los principales colaboradores consultados en Left to Solve, con enlaces a las pruebas. [Clasificación de colaboradores](https://lefttosolve.com/contributors)
+En el modo de reserva inicial, el bot agrupa hasta seis objetivos en cada búsqueda de PR. La primera ronda de cada objetivo nuevo recibe ejemplos públicos de técnicas de cinco de los principales colaboradores consultados en Left to Solve, con enlaces a las pruebas. [Clasificación de colaboradores](https://lefttosolve.com/contributors)
 
 Si Codex identifica una publicación que resuelve el objetivo exacto, el bot guarda la referencia en el historial y continúa con otro objetivo. Esos casos aparecen como `omitido` en `estado`.
 
@@ -83,7 +83,7 @@ python3 tools/lefttosolve-bot/lefttosolve_bot.py ejecutar \
 
 ## Verificar antes de reservar
 
-`--reservar-al-verificar` obtiene el enunciado y el esqueleto desde la ficha pública. La búsqueda y la comprobación en Lean trabajan sin reserva. Con `--create-pr`, el bot comprueba de nuevo la disponibilidad y los PR pendientes, solicita la reserva exacta al tener una prueba verificada y publica con esa reserva. Si el envío se aplaza, la prueba queda guardada para otro intento. [Guía de Left to Solve](https://lefttosolve.com/join.txt)
+`--reservar-al-verificar` obtiene el enunciado y el esqueleto desde la ficha pública. El arranque, la asignación y la comprobación en Lean funcionan con los datos de Left to Solve y el historial local. Con `--create-pr`, el bot consulta GitHub al tener una prueba verificada, comprueba los PR pendientes y solicita la reserva exacta solo si puede publicar. Los PR ajenos todavía abiertos pueden descubrirse al llegar a esa etapa. Si GitHub falla tras los reintentos, el envío se aplaza y las pruebas quedan guardadas para otra ejecución. [Guía de Left to Solve](https://lefttosolve.com/join.txt)
 
 ```bash
 python3 tools/lefttosolve-bot/lefttosolve_bot.py ejecutar \
