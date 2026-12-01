@@ -27,7 +27,7 @@ from lefttosolve_panel import Activity, clear_focus_selection, focus_selection, 
 SITE = "https://lefttosolve.com"
 UPSTREAM = "lefttosolve2/open-math-agents"
 UPSTREAM_GIT = f"https://github.com/{UPSTREAM}.git"
-CEILING = 60
+CEILING = 65
 PAGE_SIZE = 200
 STEP_PRIORITY_BATCH = 8
 FOCUS_DISCOVERY_BATCH = 3
@@ -136,7 +136,11 @@ en pocas frases las vías probadas, los lemas útiles y el bloqueo concreto.
 Si no tienes un candidato, deja lean vacío y guarda cualquier fragmento Lean
 útil en summary. Si hay notas de rondas previas, evita repetir sus errores y
 parte de los avances que sigan aplicando. Si recibes ideas del equipo, elige
-las que apoyen la meta exacta y comprueba sus hipótesis antes de usarlas."""
+las que apoyen la meta exacta y comprueba sus hipótesis antes de usarlas.
+Si el contexto incluye public_note, redacta summary y next_step en inglés
+para el equipo. Incluye solo el método, los lemas útiles y el bloqueo concreto.
+No incluyas datos del entorno, credenciales ni registros del proceso. Deja
+summary vacío si no hay un hallazgo matemático que comunicar."""
 
 SOLVER_ROLE = ("solver", "Formalizador", "Construye el candidato que comprueba Lean.")
 TEAM_ROLES = (
@@ -301,12 +305,13 @@ class Site:
     def __init__(self):
         self.spacing = RequestSpacing(3)
 
-    def request(self, path, method="GET", *, stop=None, quick=False, **params):
+    def request(self, path, method="GET", *, stop=None, quick=False, data=None, **params):
         url = SITE + path + ("?" + urlencode(params) if params else "")
         # El GET del desk crea una reserva. Repetirlo a ciegas puede dejar otra reserva activa.
         read_only = method == "GET" and not path.startswith("/api/desk/")
         delays = SITE_RETRY_DELAYS if read_only and not quick else ()
         request_timeout = 8 if quick else 30
+        upload = [] if data is None else ["--header", "Content-Type: text/plain; charset=utf-8", "--data-binary", "@-"]
         for delay in (*delays, None):
             self.spacing.wait(stop)
             status = 0
@@ -314,8 +319,8 @@ class Site:
                 result = command([
                     "curl", "--disable", "--silent", "--show-error", "--compressed",
                     "--connect-timeout", "8", "--max-time", str(request_timeout), "--request", method,
-                    "--write-out", "\n%{http_code}", url,
-                ], timeout=request_timeout + 5, check=False, stop=stop if read_only else None)
+                    *upload, "--write-out", "\n%{http_code}", url,
+                ], timeout=request_timeout + 5, check=False, stop=stop if read_only else None, data=data)
             except CommandTimeout:
                 reason = "tiempo de espera agotado"
             else:
@@ -1055,6 +1060,10 @@ def previous_rounds(run, problem_id, signature):
 
 def should_attempt(run, problem_id):
     previous = run.previous(problem_id)
+    if getattr(run.args, "dejar_notas", False) and (
+        previous.get("status") == "verificado" or (run.folder / "verified" / f"{problem_id}.lean").is_file()
+    ):
+        return False
     if not previous:
         return True
     if previous.get("status") == "pr-pendiente":
@@ -1139,7 +1148,8 @@ def public_assignment(run, item, *, stop=None):
     focused = getattr(run.args, "enfoque", False)
     try:
         status, detail = run.site.json(
-            f"/api/problems/{quote(problem_id, safe='')}", stop=stop, quick=focused, **query,
+            f"/api/problems/{quote(problem_id, safe='')}", stop=stop,
+            quick=focused or getattr(run.args, "dejar_notas", False), **query,
         )
     except SiteUnavailable as error:
         if focused:
@@ -1211,11 +1221,39 @@ def reserve(run, item, *, wait_for_capacity=True, stop=None):
             reported.get("id") != problem_id or not matches
             or assigned.get("file") != relative or assigned.get("othersWorking") != 0
             or (run.root / relative).exists()
+            or (getattr(run.args, "dejar_notas", False) and lease.token.startswith("offline-"))
         ):
             say(f"Se devolvió una reserva que ya no cumple los filtros de {problem_id}.")
             yield None
         else:
             yield assigned, lease
+
+
+def leave_attempt_note(run, progress, entry, summaries, *, stop):
+    if not isinstance(progress, Lease) or progress.token.startswith("offline-") or progress.settled.is_set() or stop.is_set():
+        return
+    details = list(dict.fromkeys(summary for summary in summaries if len(summary) >= 20))[-3:]
+    if not details:
+        return
+    note = "DEAD END: This attempt did not produce a verified proof.\n\n" + "\n\n".join(details)
+    progress.show("Enviando nota a Left to Solve")
+    try:
+        status, body = run.site.request("/api/desk/note", "POST", lease=progress.token, data=note[:4000], quick=True)
+        if status not in (200, 201, 204):
+            raise BotError(f"Left to Solve no confirmó la nota (HTTP {status}).")
+        response = json.loads(body) if body.strip() else {}
+        if not isinstance(response, dict) or response.get("error"):
+            raise BotError(f"Left to Solve no confirmó la nota (HTTP {status}).")
+    except (BotError, ValueError) as error:
+        entry["desk_note"] = {"status": "sin-confirmar"}
+        say(f"{entry['id']} · nota sin confirmación. {short_message(error)} Los avances quedaron en el historial local.")
+    else:
+        number = response.get("id")
+        entry["desk_note"] = {"status": "enviada"}
+        if type(number) is int and number > 0:
+            entry["desk_note"]["id"] = number
+        say(f"{entry['id']} · nota enviada a Left to Solve.")
+    run.record(entry)
 
 
 def mark_open_proof(run, entry, pr):
@@ -1549,6 +1587,9 @@ def attempt(run, item, profile, *, stop=None, team_profiles=None):
     problem_id = item["id"]
     late_reservation = getattr(args, "reservar_al_verificar", False)
     focused = getattr(args, "enfoque", False)
+    leave_notes = getattr(args, "dejar_notas", False)
+    if leave_notes and not should_attempt(run, problem_id):
+        return False
     if focused and run.previous(problem_id).get("status") == "verificado":
         focus_diagnostic(run, problem_id, "La prueba ya está guardada. El equipo pasará a otro objetivo.")
         return False
@@ -1572,6 +1613,13 @@ def attempt(run, item, profile, *, stop=None, team_profiles=None):
                 return False
             progress = ProblemProgress(problem_id, progress=args.progreso, activity=run.activity)
         else:
+            if leave_notes:
+                try:
+                    if public_assignment(run, item, stop=stop) is None:
+                        return False
+                except BotError as error:
+                    say(f"{problem_id} · ficha pública sin confirmar. {short_message(error)}")
+                    return False
             reservation = stack.enter_context(reserve(run, item))
             if reservation is None:
                 return False
@@ -1644,6 +1692,8 @@ def attempt(run, item, profile, *, stop=None, team_profiles=None):
             "brief": compact_brief(brief, problem),
             **draft,
         }
+        if leave_notes:
+            context["public_note"] = True
         if not step and assigned.get("disproofSkeleton"):
             context["disproof_skeleton"] = assigned["disproofSkeleton"]
         notes = list(dict.fromkeys(
@@ -1682,6 +1732,7 @@ def attempt(run, item, profile, *, stop=None, team_profiles=None):
         lean_timeout = getattr(args, "lean_minutes", 0) * 60 or None
         reason = ""
         checked_proofs = set()
+        note_summaries = []
         with tempfile.TemporaryDirectory(prefix="attempt-", dir=folder) as temporary:
             temporary = Path(temporary)
             for attempt_number in range(1 if saved else args.repairs + 1):
@@ -1752,6 +1803,8 @@ def attempt(run, item, profile, *, stop=None, team_profiles=None):
                     run.record(entry)
                 if stop.is_set():
                     raise RunStopped
+                if leave_notes and summary.strip():
+                    note_summaries.append(short_message(summary, 1100))
                 if publication and summary.strip():
                     entry.pop("draft", None)
                     entry.pop("unfinished", None)
@@ -1761,6 +1814,8 @@ def attempt(run, item, profile, *, stop=None, team_profiles=None):
                     )
                     run.record(entry)
                     progress.reason = "other"
+                    if leave_notes:
+                        leave_attempt_note(run, progress, entry, note_summaries + [f"Reference to check for this exact statement: {publication}"], stop=stop)
                     say(f"{problem_id} · omitido por resultado ya publicado · {publication}")
                     return False
                 if not proof.strip():
@@ -1815,6 +1870,8 @@ def attempt(run, item, profile, *, stop=None, team_profiles=None):
                     run.record(entry)
                     progress.reason = "out_of_time"
                     progress.show(reason)
+                    if leave_notes:
+                        leave_attempt_note(run, progress, entry, note_summaries, stop=stop)
                     return True
                 if args.progreso:
                     progress.show(
@@ -1878,6 +1935,8 @@ def attempt(run, item, profile, *, stop=None, team_profiles=None):
         entry.pop("unfinished", None)
         entry["reason"] = reason
         run.record(entry)
+        if leave_notes:
+            leave_attempt_note(run, progress, entry, note_summaries, stop=stop)
         note = short_message(entry.get("summary")) if args.progreso else ""
         message = f"Sin prueba verificada para {problem_id}. {reason}"
         say(f"{message} {note}".rstrip())
@@ -1886,6 +1945,7 @@ def attempt(run, item, profile, *, stop=None, team_profiles=None):
 
 def work_items(run):
     include_steps = run.args.incluir_pasos
+    steps_only = getattr(run.args, "solo_pasos", False)
     parents = candidates(run.site, run.args.max_difficulty, include_busy=include_steps, stop=run.discovery_stop)
     if not include_steps:
         yield from parents
@@ -1895,11 +1955,12 @@ def work_items(run):
         say("Buscando pasos pendientes y ordenándolos por tamaño.")
     while batch := list(islice(parents, STEP_PRIORITY_BATCH)):
         steps = [step for parent in batch for step in reduction_steps(run, parent)]
-        steps.sort(key=lambda step: (
+        steps.sort(key=step_size_order if steps_only else lambda step: (
             step["points"] or inf, step["statement_size"] or inf, step["difficulty"], step["id"],
         ))
         yield from steps
-        yield from (parent for parent in batch if parent.get("liveAgents") == 0)
+        if not steps_only:
+            yield from (parent for parent in batch if parent.get("liveAgents") == 0)
 
 
 def local_reduction_index(run, solved, live):
@@ -1929,11 +1990,39 @@ def local_reduction_index(run, solved, live):
     return index
 
 
+def step_size_order(step):
+    return step["statement_size"] or inf, step["difficulty"], step["id"]
+
+
+def small_steps_from_map(run, index):
+    try:
+        status, data = run.site.json("/map-data.json", stop=run.discovery_stop, quick=True)
+    except BotError:
+        return None
+    rows = data.get("rows")
+    if status != 200 or not isinstance(rows, list) or not rows:
+        return None
+    steps = []
+    matched = False
+    for row in rows:
+        if not isinstance(row, list) or len(row) != 5 or not isinstance(row[0], str) or row[0] not in index:
+            continue
+        problem_id, _, _, kind, difficulty = row
+        # La capa pública del mapa usa el código 0 para los problemas abiertos.
+        if type(kind) is not int or type(difficulty) is not int:
+            continue
+        matched = True
+        if kind == 0 and 1 <= difficulty <= run.args.max_difficulty:
+            steps.extend(dict(step, difficulty=difficulty) for step in index[problem_id].values())
+    return sorted(steps, key=step_size_order) if matched else None
+
+
 def local_batches(run):
+    steps_only = getattr(run.args, "solo_pasos", False)
     if run.args.progreso:
         say("Preparando la cola con las reducciones del checkout.")
     try:
-        status, data = run.site.json("/api/map", stop=run.discovery_stop)
+        status, data = run.site.json("/api/map", stop=run.discovery_stop, quick=steps_only)
     except BotError:
         status, data = 0, {}
     if status != 200 or not isinstance(data.get("solved"), list) or not isinstance(data.get("live"), dict):
@@ -1942,15 +2031,23 @@ def local_batches(run):
         return
     solved = {id_ for id_ in data["solved"] if isinstance(id_, str)}
     index = local_reduction_index(run, solved, data["live"])
+    if steps_only:
+        if not index:
+            return
+        chosen = small_steps_from_map(run, index)
+        if chosen is not None:
+            yield chosen
+            return
     parents = candidates(run.site, run.args.max_difficulty, include_busy=True, stop=run.discovery_stop)
-    while batch := list(islice(parents, STEP_PRIORITY_BATCH)):
+    while batch := list(islice(parents, PAGE_SIZE if steps_only else STEP_PRIORITY_BATCH)):
         steps = [
             dict(step, difficulty=parent["difficulty"])
             for parent in batch for step in index.pop(parent["id"], {}).values()
         ]
         if steps:
-            yield sorted(steps, key=lambda step: (step["statement_size"] or inf, step["difficulty"], step["id"]))
-        yield [parent for parent in batch if parent.get("liveAgents") == 0]
+            yield sorted(steps, key=step_size_order)
+        if not steps_only:
+            yield [parent for parent in batch if parent.get("liveAgents") == 0]
 
 
 def backlog_batches(run, *, verified_only=False):
@@ -2010,8 +2107,9 @@ def checked_candidates(run):
     parallel = run.args.parallel * len(run.args.codex_profiles)
     batch_size = min(6, parallel, run.args.attempts or 6)
     batches = local_batches(run) if run.args.cola_local and run.args.incluir_pasos else (None,)
+    sources = batches if getattr(run.args, "solo_pasos", False) else chain(backlog_batches(run), batches)
     seen = set()
-    for source in chain(backlog_batches(run), batches):
+    for source in sources:
         queued = remaining_candidates(run, source, seen=seen)
         if getattr(run.args, "reservar_al_verificar", False):
             yield from queued
@@ -2112,7 +2210,8 @@ def focus_routes(run, parent, detail=None, *, stop=None, step_id=None, retry=Fal
         routes.append((rank, reduction, steps, missing))
     routes.sort(key=lambda route: (route[0], route[1]))
     if (
-        step_id is None and problem.get("liveAgents") == 0 and not (problem.get("claim") or problem.get("claimed"))
+        step_id is None and not getattr(run.args, "solo_pasos", False) and problem.get("liveAgents") == 0
+        and not (problem.get("claim") or problem.get("claimed"))
         and not live.get(root_id) and focus_should_attempt(run, root_id, retry=retry)
     ):
         routes.append(((True, inf, 0, inf), None, [dict(parent, specialty=specialty)], 1))
@@ -2513,6 +2612,8 @@ def run_workers(run):
         say("Buscando pruebas verificadas pendientes de envío en el historial local.")
     else:
         say(f"Capacidad: {run.args.parallel} problema(s) por cuenta · {capacity} en total.")
+        if getattr(run.args, "dejar_notas", False):
+            say("Reserva inicial en Left to Solve y notas al devolver objetivos sin prueba.")
     if late_reservation and not send_only:
         say("Verificación local antes de reservar.")
         if run.args.create_pr:
@@ -2618,6 +2719,14 @@ def options():
         help="Incluye pasos pendientes de reducciones aceptadas cuyo problema cumple el límite.",
     )
     run.add_argument(
+        "--solo-pasos", action="store_true",
+        help="Trabaja solo en hipótesis de reducciones y favorece los enunciados Lean más cortos.",
+    )
+    run.add_argument(
+        "--dejar-notas", action="store_true",
+        help="Reserva antes de trabajar y comparte los avances útiles con Left to Solve antes de devolver el objetivo.",
+    )
+    run.add_argument(
         "--cola-local", action="store_true",
         help="Con --incluir-pasos, prepara candidatos desde las reducciones del checkout y el mapa del sitio.",
     )
@@ -2637,7 +2746,8 @@ def options():
     for action in (run, send, panel, focus_panel, sub.add_parser("estado", help="Consulta el historial y el estado de los PR.")):
         action.add_argument("--repo", type=Path, default=Path.cwd(), help="Checkout de Open Math Agents con Lean preparado.")
     for action in (listing, run, send):
-        action.add_argument("--max-dificultad", dest="max_difficulty", type=int, default=60, choices=range(1, CEILING + 1), metavar="1–60")
+        action.add_argument("--max-dificultad", dest="max_difficulty", type=int, default=60,
+                            choices=range(1, CEILING + 1), metavar=f"1–{CEILING}")
     args = parser.parse_args()
     if args.action == "listar" and args.cantidad < 1:
         parser.error("--cantidad debe ser positiva.")
@@ -2663,6 +2773,11 @@ def options():
             args.parallel = 1
             args.reservar_al_verificar = True
             args.incluir_pasos = True
+        if args.solo_pasos:
+            args.incluir_pasos = True
+            args.cola_local = True
+        if args.dejar_notas and args.reservar_al_verificar:
+            parser.error("--dejar-notas requiere reservar al iniciar. Úsalo en paralelo con reserva inicial.")
         if args.parallel > MAX_PARALLEL and not args.reservar_al_verificar:
             parser.error("Más de cinco problemas por cuenta requiere --reservar-al-verificar.")
         profiles = [path.expanduser().resolve() for path in args.codex_profiles or []]

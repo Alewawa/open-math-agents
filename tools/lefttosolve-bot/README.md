@@ -41,7 +41,7 @@ python3 tools/lefttosolve-bot/lefttosolve_bot.py ejecutar \
   --repo ../oma-trabajo --modelo gpt-6.2-sol --razonamiento-alto --intentos 3 --create-pr
 ```
 
-Usa un identificador de modelo disponible en tu cuenta. `--max-dificultad` permite bajar el límite. `--minutos` controla el tiempo de Codex por problema y por defecto es 20. Dentro de ese presupuesto, `--reparaciones` fija el máximo de rondas adicionales, dos por defecto. Si la primera ronda acaba sin candidato, la segunda prueba otra estrategia. Una tercera ronda requiere un candidato que corregir. Usa `--intentos 0` para procesar el catálogo elegible en una sesión y Ctrl+C para detenerla.
+Usa un identificador de modelo disponible en tu cuenta. `--max-dificultad` admite valores de 1 a 65 y por defecto es 60. `--minutos` controla el tiempo de Codex por problema y por defecto es 20. Dentro de ese presupuesto, `--reparaciones` fija el máximo de rondas adicionales, dos por defecto. Si la primera ronda acaba sin candidato, la segunda prueba otra estrategia. Una tercera ronda requiere un candidato que corregir. Usa `--intentos 0` para procesar el catálogo elegible en una sesión y Ctrl+C para detenerla.
 
 Lean tiene un reloj independiente. `--minutos-lean 0`, el valor predeterminado, permite que la compilación y la comprobación locales terminen a su ritmo. Un valor positivo, por ejemplo `--minutos-lean 120`, aplica ese límite a cada comprobación, contado desde que se ejecuta el verificador. Si alcanza el límite, el candidato queda guardado para comprobarlo en la siguiente ejecución. El verificador oficial sigue evaluando el objetivo y auditando los axiomas. GitHub aplica sus propios límites al verificar un PR.
 
@@ -82,6 +82,18 @@ python3 tools/lefttosolve-bot/lefttosolve_bot.py ejecutar \
 ```
 
 `--paralelo 5` permite hasta cinco problemas activos por cuenta. Con los dos perfiles, el máximo es diez. Codex trabaja en paralelo y el verificador de Lean usa el checkout compartido de a una prueba por vez. `--intentos` cuenta el total de problemas de la ejecución entre todas las cuentas. Para usar solo la sesión habitual de Codex con cinco problemas a la vez, omite las opciones `--perfil-codex`.
+
+### Diez pasos pequeños con notas en Left to Solve
+
+```bash
+python3 tools/lefttosolve-bot/lefttosolve_bot.py ejecutar \
+  --repo ../oma-trabajo --modelo gpt-6.2-sol --razonamiento-alto \
+  --perfil-codex "$HOME/.codex-lts-1" --perfil-codex "$HOME/.codex-lts-2" \
+  --paralelo 5 --solo-pasos --max-dificultad 65 --minutos 45 --minutos-lean 0 \
+  --intentos 0 --dejar-notas --create-pr --progreso
+```
+
+`--solo-pasos` ordena las hipótesis disponibles por la longitud de su enunciado Lean. La dificultad se toma del problema principal. Antes de iniciar Codex, el bot comprueba los PR abiertos, consulta la ficha exacta y solicita una reserva a Left to Solve. Las pruebas locales verificadas quedan en el historial. Si el intento termina sin prueba y hay hallazgos útiles, `--dejar-notas` envía una nota antes de devolver la reserva. El monitor general registra la confirmación del sitio. [Guía oficial de notas](https://lefttosolve.com/join.txt)
 
 ## Verificar antes de reservar
 

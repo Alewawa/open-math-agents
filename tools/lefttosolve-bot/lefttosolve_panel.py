@@ -183,7 +183,7 @@ def snapshot(folder):
         activity.update(running=False, active={}, status="El bot ya no está activo")
     fields = (
         "id", "kind", "difficulty", "points", "account", "time", "updated_at",
-        "status", "reason", "summary", "source", "url", "pending_pr",
+        "status", "reason", "summary", "source", "url", "pending_pr", "desk_note",
     )
     activity["active"] = list(activity.get("active", {}).values())
     activity["history"] = [

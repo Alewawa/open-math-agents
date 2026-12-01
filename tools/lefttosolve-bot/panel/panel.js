@@ -112,13 +112,19 @@ function updateTimers() {
 
 function detailsFor(item) {
   const reference = link(item.source, "Fuente publicada");
-  if (!item.reason && !item.summary && !reference) return null;
+  if (!item.reason && !item.summary && !reference && !item.desk_note) return null;
   const details = element("details");
   details.dataset.problem = item.id;
   const content = element("div", "details-content");
   if (item.reason) content.append(element("p", "", item.reason));
   if (item.summary && item.summary !== item.reason) content.append(element("p", "", item.summary));
   if (reference) content.append(reference);
+  if (item.desk_note?.status === "enviada") {
+    const label = item.desk_note.id ? "Nota #" + item.desk_note.id + " en Left to Solve" : "Nota enviada a Left to Solve";
+    content.append(link("https://lefttosolve.com/p/" + encodeURIComponent(item.id), label));
+  } else if (item.desk_note?.status === "sin-confirmar") {
+    content.append(element("p", "", "Left to Solve no confirmó la nota. Los avances quedaron guardados localmente."));
+  }
   details.append(element("summary", "", "Ver detalle"), content);
   return details;
 }
