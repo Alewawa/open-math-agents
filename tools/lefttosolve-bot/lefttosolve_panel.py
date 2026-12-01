@@ -76,6 +76,12 @@ class Activity:
             item = self.data.get("active", {}).get(problem_id)
             if item is not None:
                 item.update(phase=phase, phase_time=time.time())
+                focus = self.data.get("focus")
+                if focus is not None and focus.get("goal") == problem_id:
+                    timeline = focus.setdefault("timeline", [])
+                    if not timeline or timeline[-1]["phase"] != phase:
+                        timeline.append({"phase": phase, "time": item["phase_time"]})
+                        del timeline[:-24]
                 self.save()
 
     def focus_update(self, **changes):
@@ -89,7 +95,21 @@ class Activity:
         with self.lock:
             focus = self.data.get("focus")
             if focus is not None:
-                focus["members"].setdefault(name, {}).update(phase=phase, **details)
+                member = focus["members"].setdefault(name, {})
+                if phase == "activo":
+                    member.update(started_at=time.time(), ended_at=None)
+                elif member.get("phase") == "activo":
+                    member["ended_at"] = time.time()
+                member.update(phase=phase, **details)
+                self.save()
+
+    def focus_reset_members(self):
+        with self.lock:
+            focus = self.data.get("focus")
+            if focus is not None:
+                for member in focus["members"].values():
+                    member.update(phase="en-espera", account=None, started_at=None, ended_at=None)
+                focus["timeline"] = []
                 self.save()
 
     def focus_event(self, role, text, *, goal=None):
@@ -113,16 +133,18 @@ def focus_selection(folder):
     return selection if isinstance(selection, dict) and isinstance(selection.get("ticket"), str) else None
 
 
-def save_focus_selection(folder, problem):
+def save_focus_selection(folder, problem=None, *, only_if_empty=False):
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / "enfoque-siguiente.json"
     with (folder / "enfoque-seleccion.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        selection = {
-            "id": problem["id"], "title": problem.get("title") or problem["id"],
-            "difficulty": problem.get("difficulty"),
-            "ticket": str(time.time_ns()),
-        }
+        if only_if_empty and (current := focus_selection(folder)):
+            return current
+        selection = {"ticket": str(time.time_ns())}
+        if problem is None:
+            selection["mode"] = "automatic"
+        else:
+            selection.update(id=problem["id"], title=problem.get("title") or problem["id"], difficulty=problem.get("difficulty"))
         temporary = path.with_suffix(".tmp")
         temporary.write_text(json.dumps(selection, ensure_ascii=False), encoding="utf-8")
         temporary.replace(path)
@@ -261,6 +283,8 @@ def handler_for(folder, *, focus=False, search_problems=None, validate_problem_i
                 elif set(data) == {"id"} and isinstance(data["id"], str):
                     problem_id = validate_problem_id(data["id"].strip())
                     selection = save_focus_selection(folder, {"id": problem_id})
+                elif data == {"automatic": True} and data["automatic"] is True:
+                    selection = save_focus_selection(folder)
                 else:
                     raise ValueError("Indica el ID de un problema principal.")
             except OSError as error:

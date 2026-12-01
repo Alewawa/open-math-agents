@@ -115,16 +115,16 @@ Las rondas completadas guardan sus notas, candidatos y diagnósticos de Lean en 
 
 ### Modo enfoque y equipo de agentes
 
-El modo `--enfoque` trabaja un problema principal a la vez. En cada lote favorece las rutas de reducción con menos hipótesis pendientes y atiende consecutivamente las de la ruta elegida que están disponibles en el checkout. El mapa de Left to Solve permite filtrar los pasos ya resueltos o reservados. Si toda la ruta queda descartada al comprobar las fichas individuales, el bot revisa otra ruta del mismo problema y, si está disponible, la prueba directa. `--problema ID` fija el primer problema principal. Con `--intentos 0` continúa con los siguientes. La reserva se solicita tras la verificación, al usar `--create-pr`.
+El modo `--enfoque` trabaja un problema principal a la vez y favorece las rutas de reducción con menos hipótesis pendientes. Con `--create-pr` hace un solo intento de publicar una prueba que acaba de verificar. Las pruebas verificadas de sesiones anteriores y los envíos aplazados quedan en disco. `--problema ID` fija el primer problema. Con `--intentos 0` el bot sigue buscando otro problema cuando completa una prueba directa o las hipótesis pendientes de una reducción principal.
 
 ```bash
 python3 tools/lefttosolve-bot/lefttosolve_bot.py ejecutar \
   --repo ../oma-trabajo --modelo gpt-6.2-sol --razonamiento-alto \
   --perfil-codex "$HOME/.codex-lts-1" --perfil-codex "$HOME/.codex-lts-2" \
-  --enfoque --equipo 5 --intentos 0 --max-dificultad 60 --create-pr --progreso
+  --enfoque --equipo 10 --intentos 0 --max-dificultad 60 --minutos-lean 0 --create-pr --progreso
 ```
 
-El equipo empieza con un formalizador. Ante un diagnóstico concreto de Lean, hasta cuatro consultores investigan el mismo bloqueo desde el campo, la estrategia matemática, los casos límite y las tácticas de Lean. Cada consulta tiene hasta 90 segundos dentro del presupuesto de la ronda. Si queda otra ronda, el formalizador y los consultores pueden coincidir. En la última ronda, el formalizador recibe las ideas antes de reintentar. Las consultas quedan guardadas por objetivo. `--equipo 1` mantiene el trabajo secuencial con un solo agente.
+En la primera ronda, un formalizador y hasta nueve especialistas trabajan al mismo tiempo sobre el mismo objetivo. Con dos perfiles y diez agentes se asignan cinco a cada cuenta. Las consultas tienen hasta 90 segundos y las ideas se guardan conforme llegan. El formalizador usa esas ideas en las siguientes rondas. Lean ejecuta una comprobación oficial por candidato. `--equipo 1` usa solo el formalizador.
 
 Desde otra terminal, inicia el panel del equipo y abre [localhost:8766](http://localhost:8766).
 
@@ -132,9 +132,9 @@ Desde otra terminal, inicia el panel del equipo y abre [localhost:8766](http://l
 python3 tools/lefttosolve-bot/lefttosolve_bot.py panel-enfoque --repo ../oma-trabajo
 ```
 
-El panel muestra el problema principal, la ruta, los agentes activos, sus sugerencias y los resultados de Lean. La bitácora indica cuándo empieza Codex y por qué se descarta un objetivo. El panel también muestra los enlaces a los PR enviados.
+El panel muestra el objetivo actual, la ruta, los tiempos por agente, las fases de Codex, Lean y GitHub, las sugerencias y los enlaces a los PR.
 
-En **Elegir problema** puedes buscar por título o pegar un ID principal, como `oeis-a001570`. **Usar este ID** guarda la selección localmente. El bot consulta su disponibilidad al arrancar o al terminar el intento en curso y muestra el resultado junto al selector. Si cambias de idea, puedes reemplazarlo o quitarlo desde **Siguiente problema**.
+En **Elegir problema** puedes buscar por título o pegar un ID o enlace de Left to Solve. Cuando confirma la nueva selección, el bot interrumpe el objetivo anterior y conserva los avances guardados. Si ya había enviado una solicitud de creación de PR a GitHub, esa solicitud puede completarse. Cuando se agotan las opciones para un problema elegido y sigue pendiente, el panel permite elegir otro problema o pulsar **Volver a automático**.
 
 ### Monitor general
 

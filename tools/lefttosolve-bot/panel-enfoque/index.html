@@ -22,18 +22,21 @@
       <div><h1>Enfoque matemático</h1><p id="session">Esperando una sesión en modo enfoque.</p></div>
     </header>
     <section class="card selector" aria-labelledby="selector-title">
-      <h2 id="selector-title">Elegir problema</h2>
+      <div class="card-top selection-heading">
+        <h2 id="selector-title">Elegir problema</h2>
+        <button class="selector-button secondary" id="automatic" type="button" hidden>Volver a automático</button>
+      </div>
       <form id="problem-search">
-        <label class="sr-only" for="problem-query">Título o ID del problema principal</label>
+        <label class="sr-only" for="problem-query">Título, ID o enlace de Left to Solve</label>
         <input id="problem-query" name="q" type="search" maxlength="240"
-               autocomplete="off" placeholder="Buscar por título o pegar el ID">
+               autocomplete="off" placeholder="Busca por título o pega un ID o enlace">
         <button class="selector-button" type="submit">Buscar</button>
-        <button class="selector-button secondary" id="pick-id" type="button">Usar este ID</button>
+        <button class="selector-button secondary" id="pick-id" type="button">Trabajar en este problema</button>
       </form>
       <p id="selector-message" class="empty" role="status"></p>
       <ul id="problem-results" class="problem-results"></ul>
       <div id="next-problem" class="chosen" hidden>
-        <div><span class="chosen-label">Siguiente problema</span> <a id="next-link" target="_blank" rel="noopener noreferrer"></a></div>
+        <div><span class="chosen-label">Cambio solicitado</span> <a id="next-link" target="_blank" rel="noopener noreferrer"></a></div>
         <button class="selector-button secondary" id="clear-next" type="button">Quitar</button>
       </div>
     </section>
@@ -51,6 +54,7 @@
             <div><dt>Campo</dt><dd id="field">—</dd></div>
             <div><dt>Dificultad</dt><dd id="difficulty">—</dd></div>
             <div><dt>Pendientes al elegir la ruta</dt><dd id="missing">—</dd></div>
+            <div><dt>Selección</dt><dd id="selection-mode">—</dd></div>
           </dl>
           <a id="problem-link" class="action" target="_blank" rel="noopener noreferrer" hidden>Abrir en Left to Solve</a>
         </section>
@@ -60,6 +64,11 @@
           <p class="branch" id="branch">La ruta se mostrará al asignar un problema.</p>
           <progress id="route-progress" max="1" value="0" aria-label="Pruebas verificadas en la ruta"></progress>
           <ul id="goals" class="goals"></ul>
+        </section>
+        <section class="card process" aria-labelledby="process-title">
+          <div class="card-top"><h2 id="process-title">Proceso del objetivo</h2><span id="process-time" class="process-time"></span></div>
+          <p id="process-goal" class="branch" hidden></p>
+          <ol id="timeline" class="timeline"></ol>
         </section>
       </div>
       <aside class="card team" aria-labelledby="team-title">

@@ -7,6 +7,7 @@ const memberStates = {
   "listo": ["Listo", "good"],
   "sin-idea": ["Sin propuesta", "waiting"],
   "error": ["Aplazado", "warn"],
+  "interrumpido": ["Interrumpido", "waiting"],
 };
 const proofStates = {
   "enviado": ["PR enviado", "good"],
@@ -55,8 +56,13 @@ function renderSelection(selection) {
   row.hidden = !nextProblem;
   if (nextProblem) {
     const anchor = get("next-link");
-    anchor.textContent = nextProblem.title === nextProblem.id ? nextProblem.id : nextProblem.title + " · " + nextProblem.id;
-    anchor.href = problemUrl(nextProblem.id);
+    if (nextProblem.mode === "automatic") {
+      anchor.textContent = "Selección automática";
+      anchor.removeAttribute("href");
+    } else {
+      anchor.textContent = nextProblem.title === nextProblem.id ? nextProblem.id : nextProblem.title + " · " + nextProblem.id;
+      anchor.href = problemUrl(nextProblem.id);
+    }
   }
 }
 
@@ -92,7 +98,7 @@ async function chooseProblem(payload) {
     renderSelection(data.next_problem);
     selectionTicket = data.next_problem?.ticket || null;
     get("selector-message").textContent = data.next_problem
-      ? "Selección guardada. El bot comprobará el ID al tomar el siguiente problema."
+      ? "Cambio solicitado. El estado aparecerá aquí cuando el bot lo confirme."
       : "Selección quitada.";
     if (payload.id) get("problem-results").replaceChildren();
   } catch (error) {
@@ -120,7 +126,8 @@ function renderSearch(items) {
 function renderMembers(focus, running) {
   const members = Object.values(focus.members || {});
   const working = members.filter((member) => running && member.phase === "activo").length;
-  get("member-count").textContent = working + (working === 1 ? " activo" : " activos");
+  const size = focus.team_size || members.length;
+  get("member-count").textContent = size ? working + " / " + size + " activos" : "0 activos";
   get("members").replaceChildren(...(members.length ? members.map((member) => {
     const phase = running ? member.phase : (member.phase === "activo" ? "en-espera" : member.phase);
     const [state, color] = memberStates[phase] || ["En espera", "waiting"];
@@ -131,13 +138,54 @@ function renderMembers(focus, running) {
     const content = element("div", "member-main");
     content.append(element("p", "member-name", member.name), element("p", "member-task", member.task));
     const label = Number.isInteger(member.account) ? state + " · Cta. " + member.account : state;
-    row.append(marker, content, chip(label, color));
+    const meta = element("div", "member-meta");
+    meta.append(chip(label, color));
+    if (Number.isFinite(member.started_at)) {
+      const duration = element("span", "process-time");
+      if (running && member.phase === "activo") duration.dataset.since = member.started_at;
+      else if (Number.isFinite(member.ended_at)) duration.textContent = elapsed(member.ended_at - member.started_at);
+      meta.append(duration);
+    }
+    row.append(marker, content, meta);
     return row;
   }) : [element("li", "empty", "El equipo aparecerá cuando el bot elija un problema.")]));
 }
 
+function elapsed(seconds) {
+  const count = Math.max(0, Math.floor(seconds));
+  return count >= 60 ? Math.floor(count / 60) + " min " + count % 60 + " s" : count + " s";
+}
+
+function updateTimers() {
+  const now = Date.now() / 1000;
+  for (const time of document.querySelectorAll("[data-since]")) {
+    time.textContent = elapsed(now - Number(time.dataset.since));
+  }
+}
+
+function renderTimeline(focus, active) {
+  const entries = focus.timeline || [];
+  const goal = get("process-goal");
+  goal.hidden = !focus.last_goal;
+  goal.textContent = focus.last_goal || "";
+  const timer = get("process-time");
+  timer.textContent = "";
+  delete timer.dataset.since;
+  if (Number.isFinite(active?.phase_time)) timer.dataset.since = active.phase_time;
+  const rows = entries.map((entry, index) => {
+    const row = element("li", "phase-entry");
+    if (active && index === entries.length - 1) row.dataset.active = "true";
+    const date = new Date(entry.time * 1000);
+    const time = element("time", "", dateFormat.format(date));
+    time.dateTime = date.toISOString();
+    row.append(time, element("span", "", entry.phase));
+    return row;
+  });
+  get("timeline").replaceChildren(...(rows.length ? rows : [element("li", "empty", "Las fases aparecerán al iniciar un objetivo.")]));
+}
+
 function renderEvents(focus) {
-  const events = (focus.events || []).slice(-24).reverse();
+  const events = (focus.events || []).slice().reverse();
   get("events").replaceChildren(...(events.length ? events.map((event) => {
     const row = element("li", "event");
     const meta = element("div");
@@ -160,6 +208,7 @@ function renderEvents(focus) {
 function render(data) {
   if (!selecting) renderSelection(data.next_problem);
   const focus = data.focus || {};
+  get("automatic").hidden = !data.running || focus.mode !== "manual";
   if (!selecting) {
     if (nextProblem) selectionTicket = nextProblem.ticket;
     const result = focus.selection_result;
@@ -193,6 +242,7 @@ function render(data) {
   get("field").textContent = root.specialty || "—";
   get("difficulty").textContent = Number.isInteger(root.difficulty) ? root.difficulty + "/100" : "—";
   get("missing").textContent = Number.isInteger(focus.missing) ? focus.missing : "—";
+  get("selection-mode").textContent = focus.mode === "manual" ? "Elegido por ti" : focus.mode === "automatic" ? "Automática" : "—";
   const rootStatus = data.running ? focus.status : (currentRoot ? "Último problema" : null);
   tone(get("root-status"), rootStatus || "En espera", data.running && focus.goal ? "working" : "waiting");
   get("branch").textContent = focus.branch || (currentRoot ? "Prueba directa del problema" : "La ruta se mostrará al asignar un problema.");
@@ -217,7 +267,9 @@ function render(data) {
     return row;
   }));
   renderMembers(focus, data.running);
+  renderTimeline(focus, data.running ? active.get(focus.goal) : null);
   renderEvents(focus);
+  updateTimers();
 }
 
 async function refresh() {
@@ -268,11 +320,14 @@ get("problem-search").addEventListener("submit", async (event) => {
 get("pick-id").addEventListener("click", () => {
   const id = get("problem-query").value.trim();
   if (id) chooseProblem({ id });
-  else get("selector-message").textContent = "Pega el ID del problema principal.";
+  else get("selector-message").textContent = "Pega un ID o enlace de Left to Solve.";
 });
+
+get("automatic").addEventListener("click", () => chooseProblem({ automatic: true }));
 
 get("clear-next").addEventListener("click", () => {
   if (nextProblem) chooseProblem({ ticket: nextProblem.ticket });
 });
 
 refresh();
+setInterval(updateTimers, 1000);

@@ -39,7 +39,8 @@ h1 { font-size: clamp(1.7rem, 4vw, 2.65rem); letter-spacing: -.055em; font-weigh
 .page-heading p { color: var(--muted); margin-top: 8px; font-size: .875rem; }
 .layout { display: grid; grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr); gap: 18px; align-items: start; }
 .selector { margin-bottom: 18px; }
-.selector h2 { font-size: .94rem; margin-bottom: 12px; }
+.selector h2 { font-size: .94rem; }
+.selection-heading { margin-bottom: 12px; }
 .selector form { display: flex; flex-wrap: wrap; gap: 8px; }
 .selector input { flex: 1 1 240px; min-width: 0; background: var(--canvas); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; font: inherit; font-size: .84rem; }
 .selector input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -92,6 +93,12 @@ progress::-moz-progress-bar { background: var(--accent); }
 .member-name { font-size: .84rem; font-weight: 650; }
 .member-task { color: var(--muted); font-size: .75rem; line-height: 1.5; margin-top: 5px; }
 .member .status { font-size: .68rem; }
+.member-meta { display: grid; justify-items: end; gap: 5px; }
+.process-time { font-variant-numeric: tabular-nums; color: var(--muted); font-size: .72rem; }
+.timeline { display: grid; gap: 8px; }
+.phase-entry { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 12px; padding: 8px 10px; border-left: 2px solid var(--border); color: var(--muted); font-size: .8rem; }
+.phase-entry time { font-variant-numeric: tabular-nums; font-size: .73rem; }
+.phase-entry[data-active="true"] { color: var(--text); background: #1a2a3d; border-color: var(--accent); border-radius: 0 6px 6px 0; }
 .activity { margin-top: 18px; margin-bottom: 38px; }
 .event { display: grid; grid-template-columns: 148px minmax(0, 1fr); gap: 15px; padding: 14px 0; border-bottom: 1px solid var(--border); }
 .event:first-child { padding-top: 0; }
@@ -112,6 +119,7 @@ progress::-moz-progress-bar { background: var(--accent); }
   .nav-item { font-size: .68rem; }
   .status { font-size: .66rem; }
   .details { gap: 8px; }
+  .phase-entry { gap: 8px; }
   dt { font-size: .71rem; }
   .event { grid-template-columns: 1fr; gap: 6px; }
   .event time { display: inline; margin-left: 8px; }
