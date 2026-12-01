@@ -115,7 +115,7 @@ Las rondas completadas guardan sus notas, candidatos y diagnósticos de Lean en 
 
 ### Modo enfoque y equipo de agentes
 
-El modo `--enfoque` trabaja un problema principal a la vez. En cada lote favorece las rutas de reducción con menos hipótesis pendientes y atiende consecutivamente las de la ruta elegida que están disponibles en el checkout. `--problema ID` fija el primer problema principal. Con `--intentos 0` continúa con los siguientes. La reserva se solicita tras la verificación, al usar `--create-pr`.
+El modo `--enfoque` trabaja un problema principal a la vez. En cada lote favorece las rutas de reducción con menos hipótesis pendientes y atiende consecutivamente las de la ruta elegida que están disponibles en el checkout. El mapa de Left to Solve permite filtrar los pasos ya resueltos o reservados. Si toda la ruta queda descartada al comprobar las fichas individuales, el bot revisa otra ruta del mismo problema y, si está disponible, la prueba directa. `--problema ID` fija el primer problema principal. Con `--intentos 0` continúa con los siguientes. La reserva se solicita tras la verificación, al usar `--create-pr`.
 
 ```bash
 python3 tools/lefttosolve-bot/lefttosolve_bot.py ejecutar \
@@ -132,9 +132,9 @@ Desde otra terminal, inicia el panel del equipo y abre [localhost:8766](http://l
 python3 tools/lefttosolve-bot/lefttosolve_bot.py panel-enfoque --repo ../oma-trabajo
 ```
 
-El panel muestra el problema principal, la ruta, los agentes activos, sus sugerencias y los resultados de Lean. También muestra los enlaces a los PR enviados.
+El panel muestra el problema principal, la ruta, los agentes activos, sus sugerencias y los resultados de Lean. La bitácora indica cuándo empieza Codex y por qué se descarta un objetivo. El panel también muestra los enlaces a los PR enviados.
 
-En **Elegir problema** puedes buscar por título o pegar un ID principal. La selección queda guardada y tiene prioridad en el siguiente arranque del modo enfoque. Durante una sesión, el bot toma el problema elegido cuando acaba el intento en curso. Si cambias de idea, puedes reemplazarlo o quitarlo desde **Siguiente problema**.
+En **Elegir problema** puedes buscar por título o pegar un ID principal, como `oeis-a001570`. **Usar este ID** guarda la selección localmente. El bot consulta su disponibilidad al arrancar o al terminar el intento en curso y muestra el resultado junto al selector. Si cambias de idea, puedes reemplazarlo o quitarlo desde **Siguiente problema**.
 
 ### Monitor general
 

@@ -119,7 +119,8 @@ def save_focus_selection(folder, problem):
     with (folder / "enfoque-seleccion.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         selection = {
-            "id": problem["id"], "title": problem["title"], "difficulty": problem["difficulty"],
+            "id": problem["id"], "title": problem.get("title") or problem["id"],
+            "difficulty": problem.get("difficulty"),
             "ticket": str(time.time_ns()),
         }
         temporary = path.with_suffix(".tmp")
@@ -167,7 +168,7 @@ def snapshot(folder):
     return activity
 
 
-def handler_for(folder, *, focus=False, search_problems=None, select_problem=None):
+def handler_for(folder, *, focus=False, search_problems=None, validate_problem_id=None):
     assets = Path(__file__).with_name("panel")
     focus_assets = Path(__file__).with_name("panel-enfoque")
     focus_home = ("text/html; charset=utf-8", focus_assets / "index.html")
@@ -230,12 +231,16 @@ def handler_for(folder, *, focus=False, search_problems=None, select_problem=Non
                 self.send_error(404)
 
         def do_POST(self):
-            if self.path != "/api/enfoque/seleccion" or select_problem is None:
+            if self.path != "/api/enfoque/seleccion":
                 self.send_error(501, "Operación POST no disponible")
                 return
             origin = self.headers.get("Origin")
             if not self.local_host() or origin != f"http://{self.headers['Host']}":
-                self.send_error(403)
+                address = f"http://localhost:{self.server.server_port}"
+                self.send_json(403, {"error": f"Abre el panel directamente en {address} para elegir un problema."})
+                return
+            if validate_problem_id is None:
+                self.send_json(501, {"error": "Reinicia el servidor local con el comando panel-enfoque actualizado."})
                 return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -254,7 +259,8 @@ def handler_for(folder, *, focus=False, search_problems=None, select_problem=Non
                         return
                     selection = None
                 elif set(data) == {"id"} and isinstance(data["id"], str):
-                    selection = save_focus_selection(folder, select_problem(data["id"].strip(), self.focus_ceiling()))
+                    problem_id = validate_problem_id(data["id"].strip())
+                    selection = save_focus_selection(folder, {"id": problem_id})
                 else:
                     raise ValueError("Indica el ID de un problema principal.")
             except OSError as error:
@@ -281,8 +287,8 @@ def handler_for(folder, *, focus=False, search_problems=None, select_problem=Non
     return Handler
 
 
-def serve_panel(folder, port, *, focus=False, search_problems=None, select_problem=None):
-    handler = handler_for(folder, focus=focus, search_problems=search_problems, select_problem=select_problem)
+def serve_panel(folder, port, *, focus=False, search_problems=None, validate_problem_id=None):
+    handler = handler_for(folder, focus=focus, search_problems=search_problems, validate_problem_id=validate_problem_id)
     with ThreadingHTTPServer(("127.0.0.1", port), handler) as server:
         print(f"Panel local: http://localhost:{port} · Ctrl+C para cerrar.", flush=True)
         server.serve_forever()

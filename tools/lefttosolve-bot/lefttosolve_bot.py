@@ -276,20 +276,21 @@ class Site:
     def __init__(self):
         self.spacing = RequestSpacing(3)
 
-    def request(self, path, method="GET", *, stop=None, **params):
+    def request(self, path, method="GET", *, stop=None, quick=False, **params):
         url = SITE + path + ("?" + urlencode(params) if params else "")
         # El GET del desk crea una reserva. Repetirlo a ciegas puede dejar otra reserva activa.
         read_only = method == "GET" and not path.startswith("/api/desk/")
-        delays = SITE_RETRY_DELAYS if read_only else ()
+        delays = SITE_RETRY_DELAYS if read_only and not quick else ()
+        request_timeout = 8 if quick else 30
         for delay in (*delays, None):
             self.spacing.wait(stop)
             status = 0
             try:
                 result = command([
                     "curl", "--disable", "--silent", "--show-error", "--compressed",
-                    "--connect-timeout", "8", "--max-time", "30", "--request", method,
+                    "--connect-timeout", "8", "--max-time", str(request_timeout), "--request", method,
                     "--write-out", "\n%{http_code}", url,
-                ], timeout=35, check=False, stop=stop if read_only else None)
+                ], timeout=request_timeout + 5, check=False, stop=stop if read_only else None)
             except CommandTimeout:
                 reason = "tiempo de espera agotado"
             else:
@@ -323,6 +324,8 @@ class Site:
         try:
             payload = json.loads(body)
         except ValueError as error:
+            if status == 404 and path.startswith("/api/problems/"):
+                return status, {}
             if status == 429 and path == "/api/desk/next":
                 return status, {}
             if status == 200:
@@ -946,6 +949,7 @@ class Run:
     own_pr_files: dict = field(default_factory=dict, init=False)
     own_pr_index: dict = field(default_factory=dict, init=False)
     focus_selection_retry: tuple = field(default=("", 0), init=False)
+    focus_map_cache: tuple = field(default=(0, None), init=False)
     activity: Activity = field(init=False)
 
     def __post_init__(self):
@@ -1056,29 +1060,42 @@ def publication_signature(run, item, assignment):
     return assignment_signature(assignment, checked_reduction=checked_reduction)
 
 
+def focus_diagnostic(run, problem_id, message):
+    if getattr(run.args, "enfoque", False):
+        run.activity.focus_event("Asignación", message, goal=problem_id)
+        say(f"{problem_id} · {message}")
+
+
 def public_assignment(run, item):
     problem_id = item["id"]
     run.activity.phase(problem_id, "Consultando el objetivo público")
     handle = run.user.get("login")
+    query = {"handle": handle} if handle else {}
+    focused = getattr(run.args, "enfoque", False)
     try:
         status, detail = run.site.json(
-            f"/api/problems/{quote(problem_id, safe='')}", stop=run.stop,
-            **({"handle": handle} if handle else {}),
+            f"/api/problems/{quote(problem_id, safe='')}", stop=run.stop, quick=focused, **query,
         )
     except SiteUnavailable as error:
-        say(f"{problem_id} · objetivo aplazado. {error}")
+        if focused:
+            focus_diagnostic(run, problem_id, f"Consulta aplazada. {short_message(error)}")
+        else:
+            say(f"{problem_id} · objetivo aplazado. {error}")
         return None
     if status == 404:
+        focus_diagnostic(run, problem_id, "El objetivo ya no aparece en Left to Solve.")
         return None
     if status != 200:
         raise BotError(f"No se pudo consultar el objetivo {problem_id} (HTTP {status}).")
     relative = f"proofs/{problem_id}.lean"
-    if (
-        detail.get("id") != problem_id or detail.get("proofFile") != relative
-        or detail.get("solution") is not None or detail.get("solved") is True
-        or detail.get("liveAgents") != 0 or detail.get("claim") or detail.get("claimed")
-        or (run.root / relative).exists()
-    ):
+    if detail.get("id") != problem_id or detail.get("proofFile") != relative:
+        focus_diagnostic(run, problem_id, "La ficha pública no coincide con el objetivo de la ruta.")
+        return None
+    if detail.get("solution") is not None or detail.get("solved") is True or (run.root / relative).exists():
+        focus_diagnostic(run, problem_id, "Ya hay una solución registrada para este objetivo.")
+        return None
+    if detail.get("liveAgents") != 0 or detail.get("claim") or detail.get("claimed"):
+        focus_diagnostic(run, problem_id, "El sitio no confirma que el objetivo esté libre.")
         return None
     if item["kind"] == "step":
         if (
@@ -1088,9 +1105,11 @@ def public_assignment(run, item):
             or type(detail.get("k")) is not int or not isinstance(detail.get("statement"), str)
             or not (run.root / "reductions" / f"{item['reduction']}.lean").is_file()
         ):
+            focus_diagnostic(run, problem_id, "El paso no cumple las condiciones de la ruta o falta su reducción local.")
             return None
         detail = dict(detail, lean=f"def H{detail['k']} : Prop := {detail['statement']}")
     elif not eligible(detail, run.args.max_difficulty):
+        focus_diagnostic(run, problem_id, "El problema dejó de estar abierto dentro del límite de dificultad.")
         return None
     return {
         "problem": detail, "file": relative, "points": detail.get("points"),
@@ -1334,7 +1353,10 @@ def consult(run, item, role, profile, folder, context, seconds):
 
 def focus_round(run, item, profile, folder, context, seconds, *, last_round, signature):
     def solve(payload, budget):
-        run.activity.focus_member("solver", "activo", account=run.args.codex_profiles.index(profile) + 1)
+        account = run.args.codex_profiles.index(profile) + 1
+        run.activity.focus_member("solver", "activo", account=account)
+        if not payload.get("repair_round"):
+            run.activity.focus_event("Formalizador", f"Codex inició el intento con la cuenta {account}.", goal=item["id"])
         try:
             return run_model(
                 run.root, run.args.model, folder, payload, budget,
@@ -1395,6 +1417,7 @@ def attempt(run, item, profile):
     args, site, root, folder = run.args, run.site, run.root, run.folder
     problem_id = item["id"]
     late_reservation = getattr(args, "reservar_al_verificar", False)
+    focused = getattr(args, "enfoque", False)
     if not late_reservation and not item.get("pr_checked"):
         try:
             if pending(problem_id, stop=run.stop):
@@ -1404,7 +1427,13 @@ def attempt(run, item, profile):
             return False
     with ExitStack() as stack:
         if late_reservation:
-            assigned = public_assignment(run, item)
+            try:
+                assigned = public_assignment(run, item)
+            except BotError as error:
+                if not focused:
+                    raise
+                focus_diagnostic(run, problem_id, short_message(error))
+                return False
             if assigned is None:
                 return False
             progress = ProblemProgress(problem_id, progress=args.progreso, activity=run.activity)
@@ -1424,7 +1453,10 @@ def attempt(run, item, profile):
             return False
         skeleton = assigned.get("skeleton")
         if not isinstance(skeleton, str) or not skeleton.startswith("import "):
-            raise BotError(f"El sitio no proporcionó un esqueleto Lean válido para {problem_id}.")
+            if not focused:
+                raise BotError(f"El sitio no proporcionó un esqueleto Lean válido para {problem_id}.")
+            focus_diagnostic(run, problem_id, "El objetivo carece de un esqueleto Lean válido.")
+            return False
         signature = assignment_signature(assigned)
         same_target = previous.get("target") in (None, signature)
         resumed_digest = previous.get("draft") if not saved and same_target else None
@@ -1452,14 +1484,20 @@ def attempt(run, item, profile):
         if not saved:
             run.activity.phase(problem_id, "Consultando la ficha")
             try:
-                status, brief = site.request(f"/p/{quote(problem_id, safe='')}/agent.txt", stop=run.stop)
+                path = f"/p/{quote(problem_id, safe='')}/agent.txt"
+                status, brief = site.request(path, stop=run.stop, **({"quick": True} if focused else {}))
             except SiteUnavailable as error:
-                say(f"{problem_id} · ficha aplazada. {error}")
-                return False
-            if status == 404:
-                return False
+                if not focused:
+                    say(f"{problem_id} · ficha aplazada. {error}")
+                    return False
+                status = 0
             if status != 200:
-                raise BotError(f"No se pudo leer la ficha de {problem_id} (HTTP {status}).")
+                if not focused:
+                    if status == 404:
+                        return False
+                    raise BotError(f"No se pudo leer la ficha de {problem_id} (HTTP {status}).")
+                focus_diagnostic(run, problem_id, "La guía adicional no está disponible. Se usará el objetivo Lean de la ficha validada.")
+                brief = ""
         problem = {
             key: reported[key] for key in ("id", "kind", "title", "lean", "statement", "ref") if reported.get(key)
         }
@@ -1487,7 +1525,6 @@ def attempt(run, item, profile):
                         next_step=record.get("next_step", ""),
                     )
                     break
-        focused = getattr(args, "enfoque", False)
         if focused and not saved:
             with suppress(OSError, ValueError):
                 previous_advice = json.loads(consultation_file(run, problem_id).read_text(encoding="utf-8"))
@@ -1850,31 +1887,52 @@ def tracked_attempt(run, item, profile):
         return attempt(run, item, profile)
 
 
-def focus_plan(run, parent, detail=None):
+def focus_map(run):
+    expires, availability = run.focus_map_cache
+    if time.monotonic() < expires:
+        return availability
+    try:
+        status, data = run.site.json("/api/map", stop=run.stop, quick=True)
+    except BotError:
+        status, data = 0, {}
+    if status == 200 and isinstance(data.get("solved"), list) and isinstance(data.get("live"), dict):
+        availability = {id_ for id_ in data["solved"] if isinstance(id_, str)}, data["live"]
+        delay = 120
+    else:
+        availability, delay = (set(), {}), 30
+    run.focus_map_cache = (time.monotonic() + delay, availability)
+    return availability
+
+
+def focus_routes(run, parent, detail=None):
     root_id = parent["id"]
     if detail is None and any((run.root / "reductions").glob(f"{root_id}.R*.lean")):
         try:
-            status, detail = run.site.json(f"/api/problems/{quote(root_id, safe='')}", stop=run.stop)
-        except SiteUnavailable as error:
+            status, detail = run.site.json(f"/api/problems/{quote(root_id, safe='')}", stop=run.stop, quick=True)
+        except BotError as error:
             say(f"{root_id} · ficha de reducción aplazada. {error}")
-            return None
+            return []
         if status != 200:
-            return None
+            return []
     problem = detail or parent
     if (
         problem.get("id") != root_id or not eligible(problem, run.args.max_difficulty)
         or problem.get("solution") is not None or problem.get("solved") is True
     ):
-        return None
+        return []
     fields = problem.get("fields")
     specialty = ""
     if isinstance(fields, list):
         specialty = ", ".join(FIELD_NAMES.get(field, short_message(field, 80)) for field in fields[:3] if isinstance(field, str))
     specialty = specialty or "Lean 4 y Mathlib"
     steps_by_reduction = {}
+    solved, live = focus_map(run) if problem.get("steps") else (set(), {})
+    if root_id in solved:
+        return []
     if detail is not None:
         for step in reduction_steps(run, parent, detail=detail):
-            if should_attempt(run, step["id"]):
+            goal = step["id"]
+            if goal not in solved and not live.get(goal) and should_attempt(run, goal):
                 steps_by_reduction.setdefault(step["reduction"], []).append(dict(step, specialty=specialty))
     groups = {key: [] for key in steps_by_reduction}
     for step in problem.get("steps") or []:
@@ -1884,34 +1942,38 @@ def focus_plan(run, parent, detail=None):
     for reduction, steps in steps_by_reduction.items():
         if any(step.get("refuted") is True for step in groups[reduction]):
             continue
-        missing = sum(step.get("solved") is not True for step in groups[reduction])
+        missing = sum(step.get("solved") is not True and step.get("id") not in solved for step in groups[reduction])
         steps.sort(key=lambda step: (
             not bool(run.previous(step["id"]).get("draft")),
             step["statement_size"] or inf, step["id"],
         ))
         rank = (missing != len(steps), missing, reduction.count(".H"), steps[0]["statement_size"] or inf)
         routes.append((rank, reduction, steps, missing))
-    if routes:
-        rank, branch, goals, missing = min(routes, key=lambda route: (route[0], route[1]))
-    elif (
+    routes.sort(key=lambda route: (route[0], route[1]))
+    if (
         problem.get("liveAgents") == 0 and not (problem.get("claim") or problem.get("claimed"))
-        and should_attempt(run, root_id)
+        and not live.get(root_id) and should_attempt(run, root_id)
     ):
-        rank, branch, goals, missing = (True, inf, 0, inf), None, [dict(parent, specialty=specialty)], 1
-    else:
-        return None
+        routes.append(((True, inf, 0, inf), None, [dict(parent, specialty=specialty)], 1))
     target = {
         "id": root_id, "title": problem.get("title") or root_id,
         "difficulty": problem["difficulty"], "specialty": specialty,
     }
-    return rank, target, branch, goals, missing
+    return [(rank, target, branch, goals, missing) for rank, branch, goals, missing in routes]
+
+
+def focus_problem_id(problem_id):
+    if not isinstance(problem_id, str) or not PROBLEM_ID.fullmatch(problem_id) or STEP_ID.fullmatch(problem_id):
+        raise ValueError("Indica el ID de un problema principal.")
+    if REDUCTION_FILE.fullmatch(problem_id):
+        raise ValueError("Pega el ID del problema principal, sin el sufijo de la ruta de reducción.")
+    return problem_id
 
 
 def focus_problem(site, problem_id, ceiling, *, stop=None):
-    if not isinstance(problem_id, str) or not PROBLEM_ID.fullmatch(problem_id) or STEP_ID.fullmatch(problem_id):
-        raise ValueError("Indica el ID de un problema principal.")
+    focus_problem_id(problem_id)
     try:
-        status, detail = site.json(f"/api/problems/{quote(problem_id, safe='')}", stop=stop)
+        status, detail = site.json(f"/api/problems/{quote(problem_id, safe='')}", stop=stop, quick=True)
     except BotError as error:
         raise OSError(short_message(error)) from error
     if status == 404:
@@ -1929,7 +1991,7 @@ def focus_problem(site, problem_id, ceiling, *, stop=None):
 def search_focus_problems(site, query, ceiling):
     options = {"q": query} if query else {"sort": "easiest"}
     try:
-        status, data = site.json("/api/problems", kind="open", unsolved=1, limit=12, **options)
+        status, data = site.json("/api/problems", kind="open", unsolved=1, limit=12, quick=True, **options)
     except BotError as error:
         raise OSError(short_message(error)) from error
     if status != 200 or not isinstance(data.get("items"), list):
@@ -1952,24 +2014,30 @@ def requested_focus_plan(run, active=None):
             return None
         if problem_id == active:
             if clear_focus_selection(run.folder, ticket):
+                run.activity.focus_update(selection_result={"ticket": ticket, "message": "El problema ya está activo."})
                 return None
             continue
         try:
             detail = focus_problem(run.site, problem_id or "", run.args.max_difficulty, stop=run.stop)
-            plan = focus_plan(run, detail, detail=detail)
+            routes = focus_routes(run, detail, detail=detail)
         except OSError as error:
             run.focus_selection_retry = (ticket, time.monotonic() + 30)
-            run.activity.focus_event("Selección", f"Consulta aplazada. {short_message(error)}", goal=problem_id)
+            message = f"Consulta aplazada. {short_message(error)}"
+            run.activity.focus_update(selection_result={"ticket": ticket, "message": message})
+            run.activity.focus_event("Selección", message, goal=problem_id)
             return None
         except ValueError as error:
-            plan, reason = None, str(error)
+            routes, reason = [], str(error)
         else:
             reason = "Este problema no tiene objetivos disponibles en el checkout o en el historial."
         if not clear_focus_selection(run.folder, ticket):
             continue
-        if plan is not None:
-            run.activity.focus_event("Selección", "Problema elegido desde el panel.", goal=problem_id)
-            return plan
+        if routes:
+            message = "Problema elegido desde el panel."
+            run.activity.focus_update(selection_result={"ticket": ticket, "message": message})
+            run.activity.focus_event("Selección", message, goal=problem_id)
+            return routes
+        run.activity.focus_update(selection_result={"ticket": ticket, "message": reason})
         run.activity.focus_event("Selección", reason, goal=problem_id)
         say(f"{problem_id} · {reason}")
     return None
@@ -1979,15 +2047,15 @@ def focus_plans(run):
     initial = run.args.problema
     if initial:
         detail = focus_problem(run.site, initial, run.args.max_difficulty, stop=run.stop)
-        plan = focus_plan(run, detail, detail=detail)
-        if plan:
-            yield plan
+        routes = focus_routes(run, detail, detail=detail)
+        if routes:
+            yield routes
         else:
             say(f"{initial} · sin objetivos disponibles en este momento.")
     catalogue = candidates(run.site, run.args.max_difficulty, include_busy=True, stop=run.stop)
     while batch := list(islice(catalogue, STEP_PRIORITY_BATCH)):
-        plans = [plan for item in batch if item["id"] != initial and (plan := focus_plan(run, item))]
-        yield from sorted(plans, key=lambda plan: plan[0])
+        plans = [routes for item in batch if item["id"] != initial and (routes := focus_routes(run, item))]
+        yield from sorted(plans, key=lambda routes: routes[0][0])
 
 
 def run_focus(run):
@@ -2001,25 +2069,34 @@ def run_focus(run):
             run.publisher = stack.enter_context(Publisher(run))
         automatic = iter(focus_plans(run))
         automatic_plan = manual_plan = None
+        remaining_routes = deque()
         visited = set()
         try:
             while True:
                 if run.stop.is_set():
                     raise RunStopped
-                plan = requested_focus_plan(run) or manual_plan
+                routes = requested_focus_plan(run) or manual_plan
                 manual_plan = None
-                if plan is None:
+                if routes is None and not remaining_routes:
                     if automatic_plan is None:
                         automatic_plan = next(automatic, None)
-                    plan = requested_focus_plan(run)
-                    if plan is None:
-                        plan, automatic_plan = automatic_plan, None
-                        if plan is None:
+                    routes = requested_focus_plan(run)
+                    if routes is None:
+                        routes, automatic_plan = automatic_plan, None
+                        if routes is None:
+                            if focus_selection(run.folder):
+                                run.activity.focus_update(goal=None, status="Esperando la consulta del problema elegido")
+                                if run.stop.wait(3):
+                                    raise RunStopped
+                                continue
                             break
-                        if plan[1]["id"] in visited:
+                        if routes[0][1]["id"] in visited:
                             continue
-                _, root, branch, goals, missing = plan
-                visited.add(root["id"])
+                if routes:
+                    remaining_routes = deque(routes)
+                    visited.add(routes[0][1]["id"])
+                _, root, branch, goals, missing = remaining_routes.popleft()
+                route_attempted = 0
                 members = {key: {"name": name, "task": task, "phase": "en-espera"} for key, name, task in roles}
                 run.activity.focus_update(
                     root=root, branch=branch, missing=missing, goals=[goal["id"] for goal in goals],
@@ -2037,7 +2114,9 @@ def run_focus(run):
                         run.activity.focus_member(key, "en-espera", account=None)
                     while profiles:
                         try:
-                            attempted += tracked_attempt(run, item, profiles[0])
+                            completed = tracked_attempt(run, item, profiles[0])
+                            route_attempted += completed
+                            attempted += completed
                             break
                         except CodexError as error:
                             account = run.args.codex_profiles.index(profiles.popleft()) + 1
@@ -2056,10 +2135,15 @@ def run_focus(run):
                     status = "Cambiando al problema elegido"
                 elif finished:
                     status = "Límite de intentos alcanzado"
+                elif not route_attempted:
+                    status = "Buscando otra ruta disponible" if remaining_routes else "Sin objetivos disponibles"
                 run.activity.focus_update(goal=None, status=status)
                 if finished:
                     break
-                profiles.rotate(-1)
+                if route_attempted or manual_plan is not None:
+                    remaining_routes.clear()
+                if not remaining_routes:
+                    profiles.rotate(-1)
         except BaseException:
             run.stop.set()
             raise
@@ -2226,10 +2310,11 @@ def options():
         if not args.enfoque and (args.problema is not None or args.equipo is not None):
             parser.error("--problema y --equipo requieren --enfoque.")
         if args.enfoque:
-            if args.problema is not None and (
-                not PROBLEM_ID.fullmatch(args.problema) or STEP_ID.fullmatch(args.problema)
-            ):
-                parser.error("--problema debe ser el ID de un problema principal.")
+            if args.problema is not None:
+                try:
+                    focus_problem_id(args.problema)
+                except ValueError as error:
+                    parser.error(str(error))
             args.equipo = args.equipo or 5
             args.parallel = 1
             args.reservar_al_verificar = True
@@ -2259,7 +2344,7 @@ def main():
             serve_panel(
                 folder, args.port, focus=args.action == "panel-enfoque",
                 search_problems=lambda query, ceiling: search_focus_problems(site, query, ceiling),
-                select_problem=lambda problem_id, ceiling: focus_summary(focus_problem(site, problem_id, ceiling)),
+                validate_problem_id=focus_problem_id,
             )
         except KeyboardInterrupt:
             say("Panel cerrado.")

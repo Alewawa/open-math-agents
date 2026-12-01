@@ -18,6 +18,7 @@ let currentRoot = "";
 let rendered = "";
 let nextProblem = null;
 let selecting = false;
+let selectionTicket = null;
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -60,9 +61,21 @@ function renderSelection(selection) {
 }
 
 async function focusRequest(path, options = {}) {
-  const response = await fetch(path, { ...options, cache: "no-store" });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || "No se pudo completar la consulta.");
+  let response;
+  try {
+    response = await fetch(path, { ...options, cache: "no-store" });
+  } catch {
+    throw new Error("Se perdió la conexión con el panel local. Comprueba que panel-enfoque sigue abierto.");
+  }
+  const data = await response.json().catch(() => null);
+  if (data?.error) throw new Error(data.error);
+  if (!response.ok || data === null) {
+    if ([404, 405, 501].includes(response.status)) {
+      throw new Error("El servidor local está desactualizado. Ciérralo con Ctrl+C y vuelve a iniciar panel-enfoque.");
+    }
+    if (response.status === 403) throw new Error("Abre el panel directamente en " + location.origin + ".");
+    throw new Error("El panel devolvió una respuesta inesperada (HTTP " + response.status + ").");
+  }
   return data;
 }
 
@@ -77,7 +90,10 @@ async function chooseProblem(payload) {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
     });
     renderSelection(data.next_problem);
-    get("selector-message").textContent = data.next_problem ? "Selección guardada." : "Selección quitada.";
+    selectionTicket = data.next_problem?.ticket || null;
+    get("selector-message").textContent = data.next_problem
+      ? "Selección guardada. El bot comprobará el ID al tomar el siguiente problema."
+      : "Selección quitada.";
     if (payload.id) get("problem-results").replaceChildren();
   } catch (error) {
     get("selector-message").textContent = error.message;
@@ -144,6 +160,14 @@ function renderEvents(focus) {
 function render(data) {
   if (!selecting) renderSelection(data.next_problem);
   const focus = data.focus || {};
+  if (!selecting) {
+    if (nextProblem) selectionTicket = nextProblem.ticket;
+    const result = focus.selection_result;
+    if (selectionTicket && result?.ticket === selectionTicket) {
+      get("selector-message").textContent = result.message;
+      if (!nextProblem) selectionTicket = null;
+    }
+  }
   const root = focus.root || {};
   const goals = Array.isArray(focus.goals) ? focus.goals : [];
   const ids = new Set(goals);
