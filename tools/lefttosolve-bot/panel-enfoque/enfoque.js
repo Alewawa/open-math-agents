@@ -20,6 +20,8 @@ let rendered = "";
 let nextProblem = null;
 let selecting = false;
 let selectionTicket = null;
+let repeatTicket = null;
+let currentStep = "";
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -59,8 +61,12 @@ function renderSelection(selection) {
     if (nextProblem.mode === "automatic") {
       anchor.textContent = "Selección automática";
       anchor.removeAttribute("href");
+    } else if (nextProblem.mode === "stop-retries") {
+      anchor.textContent = "Detener reintentos";
+      anchor.removeAttribute("href");
     } else {
       anchor.textContent = nextProblem.title === nextProblem.id ? nextProblem.id : nextProblem.title + " · " + nextProblem.id;
+      if (nextProblem.retry === "repeat") anchor.textContent += " · Con reintentos";
       anchor.href = problemUrl(nextProblem.id);
     }
   }
@@ -88,7 +94,7 @@ async function focusRequest(path, options = {}) {
 async function chooseProblem(payload) {
   if (selecting) return;
   selecting = true;
-  const buttons = [...document.querySelectorAll(".selector button"), get("retry-step")];
+  const buttons = [...document.querySelectorAll(".selector button"), get("retry-step"), get("stop-retries")];
   buttons.forEach((button) => { button.disabled = true; });
   get("selector-message").textContent = "Comprobando la selección…";
   try {
@@ -100,13 +106,20 @@ async function chooseProblem(payload) {
     get("selector-message").textContent = data.next_problem
       ? "Cambio solicitado. El estado aparecerá aquí cuando el bot lo confirme."
       : "Selección quitada.";
-    if (payload.id) get("problem-results").replaceChildren();
+    if (payload.id) {
+      get("problem-results").replaceChildren();
+      get("repeat-retries").checked = false;
+    }
   } catch (error) {
     get("selector-message").textContent = error.message;
   } finally {
     selecting = false;
     buttons.forEach((button) => { button.disabled = false; });
   }
+}
+
+function selectManual(id) {
+  return chooseProblem(get("repeat-retries").checked ? { id, retry: "repeat" } : { id });
 }
 
 function renderSearch(items) {
@@ -117,7 +130,7 @@ function renderSearch(items) {
     const button = element("button", "selector-button", "Elegir");
     button.type = "button";
     button.setAttribute("aria-label", "Elegir " + problem.title);
-    button.addEventListener("click", () => chooseProblem({ id: problem.id }));
+    button.addEventListener("click", () => selectManual(problem.id));
     row.append(description, button);
     return row;
   }));
@@ -161,6 +174,8 @@ function updateTimers() {
   for (const time of document.querySelectorAll("[data-since]")) {
     time.textContent = elapsed(now - Number(time.dataset.since));
   }
+  const countdown = get("retry-countdown");
+  if (!countdown.hidden) countdown.textContent = "Próximo intento en " + elapsed(Number(countdown.dataset.until) - now);
 }
 
 function renderTimeline(focus, active) {
@@ -231,6 +246,8 @@ function render(data) {
     .filter(([, url]) => /^https:\/\/github\.com\/lefttosolve2\/open-math-agents\/pull\/\d+$/.test(url || "")));
   const active = new Map(phases.map((entry) => [entry.id, entry]));
   currentRoot = typeof root.id === "string" ? root.id : "";
+  currentStep = root.selected_step || "";
+  repeatTicket = focus.retry_ticket || null;
   get("session").textContent = data.focus
     ? [data.model, data.high ? "Razonamiento alto" : "", data.status].filter(Boolean).join(" · ")
     : "Inicia el bot con --enfoque para ver el trabajo del equipo.";
@@ -242,15 +259,24 @@ function render(data) {
   get("field").textContent = root.specialty || "—";
   get("difficulty").textContent = Number.isInteger(root.difficulty) ? root.difficulty + "/100" : "—";
   get("missing").textContent = Number.isInteger(focus.missing) ? focus.missing : "—";
-  get("selection-mode").textContent = focus.mode === "manual" ? "Elegido por ti" : focus.mode === "automatic" ? "Automática" : "—";
+  get("selection-mode").textContent = focus.mode === "manual"
+    ? (repeatTicket && data.running ? "Elegido por ti · reintentos activos" : "Elegido por ti")
+    : focus.mode === "automatic" ? "Automática" : "—";
   const rootStatus = data.running ? focus.status : (currentRoot ? "Último problema" : null);
   tone(get("root-status"), rootStatus || "En espera", data.running && focus.goal ? "working" : "waiting");
-  const step = root.selected_step;
-  get("selected-step").hidden = !step;
+  get("selected-step").hidden = !currentStep;
   const stepLink = get("selected-step-link");
-  stepLink.textContent = step || "";
-  stepLink.href = step ? problemUrl(step) : "/enfoque";
-  get("retry-step").hidden = !step || focus.mode !== "manual" || !data.running || !rootStatus?.startsWith("En pausa");
+  stepLink.textContent = currentStep;
+  stepLink.href = currentStep ? problemUrl(currentStep) : "/enfoque";
+  const manual = Boolean(currentRoot && data.running && focus.mode === "manual");
+  const once = manual && !repeatTicket && rootStatus?.startsWith("En pausa");
+  get("retry-actions").hidden = !manual || (!repeatTicket && !once);
+  get("retry-step").hidden = !once;
+  get("retry-step").textContent = currentStep ? "Reintentar este paso" : "Reintentar este problema";
+  get("stop-retries").hidden = !repeatTicket;
+  const countdown = get("retry-countdown");
+  countdown.hidden = !manual || !Number.isFinite(focus.retry_at);
+  countdown.dataset.until = focus.retry_at;
   get("branch").textContent = focus.branch || (currentRoot ? "Prueba directa del problema" : "La ruta se mostrará al asignar un problema.");
   const passed = goals.filter((id) => ["verificado", "enviado"].includes(statuses.get(id))).length;
   get("route-counter").textContent = passed + " de " + goals.length + " verificadas";
@@ -325,12 +351,15 @@ get("problem-search").addEventListener("submit", async (event) => {
 
 get("pick-id").addEventListener("click", () => {
   const id = get("problem-query").value.trim();
-  if (id) chooseProblem({ id });
+  if (id) selectManual(id);
   else get("selector-message").textContent = "Pega un ID o enlace de Left to Solve.";
 });
 
 get("automatic").addEventListener("click", () => chooseProblem({ automatic: true }));
-get("retry-step").addEventListener("click", () => chooseProblem({ id: get("selected-step-link").textContent }));
+get("retry-step").addEventListener("click", () => chooseProblem({ id: currentStep || currentRoot, retry: "once" }));
+get("stop-retries").addEventListener("click", () => {
+  if (repeatTicket) chooseProblem({ stop_retries: repeatTicket });
+});
 
 get("clear-next").addEventListener("click", () => {
   if (nextProblem) chooseProblem({ ticket: nextProblem.ticket });

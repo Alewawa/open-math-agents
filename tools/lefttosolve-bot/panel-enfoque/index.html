@@ -33,6 +33,7 @@
         <button class="selector-button" type="submit">Buscar</button>
         <button class="selector-button secondary" id="pick-id" type="button">Trabajar en este objetivo</button>
       </form>
+      <label class="retry-option"><input id="repeat-retries" type="checkbox" autocomplete="off"> Seguir reintentando el objetivo elegido</label>
       <p id="selector-message" class="empty" role="status"></p>
       <ul id="problem-results" class="problem-results"></ul>
       <div id="next-problem" class="chosen" hidden>
@@ -59,7 +60,11 @@
           <a id="problem-link" class="action" target="_blank" rel="noopener noreferrer" hidden>Abrir en Left to Solve</a>
           <div class="selected-step" id="selected-step" hidden>
             <div><span class="chosen-label">Paso elegido</span> <a id="selected-step-link" target="_blank" rel="noopener noreferrer"></a></div>
+          </div>
+          <div class="selected-step" id="retry-actions" hidden>
             <button class="selector-button secondary" id="retry-step" type="button" hidden>Reintentar este paso</button>
+            <button class="selector-button secondary" id="stop-retries" type="button" hidden>Detener reintentos</button>
+            <span id="retry-countdown" class="process-time" hidden></span>
           </div>
         </section>
 

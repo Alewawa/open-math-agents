@@ -44,6 +44,8 @@ h1 { font-size: clamp(1.7rem, 4vw, 2.65rem); letter-spacing: -.055em; font-weigh
 .selector form { display: flex; flex-wrap: wrap; gap: 8px; }
 .selector input { flex: 1 1 240px; min-width: 0; background: var(--canvas); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; font: inherit; font-size: .84rem; }
 .selector input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.retry-option { display: inline-flex; align-items: center; gap: 7px; margin-top: 11px; color: var(--muted); font-size: .82rem; }
+.retry-option input { flex: none; accent-color: var(--accent); }
 .selector-button { cursor: pointer; border: 1px solid #346254; border-radius: 8px; background: #21473c; color: #caffef; padding: 7px 11px; font-size: .79rem; font-weight: 650; }
 .selector-button:hover:not(:disabled) { background: #2c594a; }
 .selector-button.secondary { background: #192d42; border-color: #36516c; color: var(--text); }

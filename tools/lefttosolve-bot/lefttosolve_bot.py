@@ -31,6 +31,7 @@ CEILING = 60
 PAGE_SIZE = 200
 STEP_PRIORITY_BATCH = 8
 FOCUS_DISCOVERY_BATCH = 3
+FOCUS_RETRY_DELAY = 30
 MAX_PARALLEL = 5
 MAX_LOCAL_PARALLEL = 10
 MAX_PROFILES = 2
@@ -197,6 +198,10 @@ class SiteUnavailable(BotError):
 
 
 class RunStopped(Exception):
+    pass
+
+
+class FocusAlreadySolved(ValueError):
     pass
 
 
@@ -1004,6 +1009,7 @@ class Run:
     own_pr_files: dict = field(default_factory=dict, init=False)
     own_pr_index: dict = field(default_factory=dict, init=False)
     focus_selection_retry: tuple = field(default=("", 0), init=False)
+    focus_repeat: tuple[str, str] | None = field(default=None, init=False)
     focus_map_cache: tuple = field(default=(0, None), init=False)
     activity: Activity = field(init=False)
 
@@ -2047,12 +2053,12 @@ def focus_map(run, *, stop=None):
 
 def focus_should_attempt(run, goal, *, retry=False):
     previous = run.previous(goal)
-    if retry and previous.get("status") == "intentado":
-        return True
+    if previous.get("status") == "intentado":
+        return retry
     return previous.get("status") != "verificado" and should_attempt(run, goal)
 
 
-def focus_routes(run, parent, detail=None, *, stop=None, step_id=None):
+def focus_routes(run, parent, detail=None, *, stop=None, step_id=None, retry=False, locally_completed=()):
     stop = run.stop if stop is None else stop
     root_id = parent["id"]
     if detail is None and any((run.root / "reductions").glob(f"{root_id}.R*.lean")):
@@ -2083,7 +2089,7 @@ def focus_routes(run, parent, detail=None, *, stop=None, step_id=None):
             goal = step["id"]
             if step_id is not None and goal != step_id:
                 continue
-            if goal not in solved and not live.get(goal) and focus_should_attempt(run, goal, retry=step_id is not None):
+            if goal not in solved and not live.get(goal) and focus_should_attempt(run, goal, retry=retry):
                 steps_by_reduction.setdefault(step["reduction"], []).append(dict(step, specialty=specialty))
     groups = {key: [] for key in steps_by_reduction}
     for step in problem.get("steps") or []:
@@ -2093,7 +2099,11 @@ def focus_routes(run, parent, detail=None, *, stop=None, step_id=None):
     for reduction, steps in steps_by_reduction.items():
         if any(step.get("refuted") is True for step in groups[reduction]):
             continue
-        missing = sum(step.get("solved") is not True and step.get("id") not in solved for step in groups[reduction])
+        missing = sum(
+            step.get("solved") is not True and step.get("id") not in solved
+            and step.get("id") not in locally_completed
+            for step in groups[reduction]
+        )
         steps.sort(key=lambda step: (
             not bool(run.previous(step["id"]).get("draft")),
             step["statement_size"] or inf, step["id"],
@@ -2103,7 +2113,7 @@ def focus_routes(run, parent, detail=None, *, stop=None, step_id=None):
     routes.sort(key=lambda route: (route[0], route[1]))
     if (
         step_id is None and problem.get("liveAgents") == 0 and not (problem.get("claim") or problem.get("claimed"))
-        and not live.get(root_id) and focus_should_attempt(run, root_id)
+        and not live.get(root_id) and focus_should_attempt(run, root_id, retry=retry)
     ):
         routes.append(((True, inf, 0, inf), None, [dict(parent, specialty=specialty)], 1))
     target = {
@@ -2145,10 +2155,9 @@ def focus_problem(site, problem_id, ceiling, *, stop=None):
         raise ValueError(f"No encontré el problema {problem_id}.")
     if status != 200:
         raise OSError(f"Left to Solve devolvió HTTP {status}.")
-    if (
-        detail.get("id") != problem_id or not eligible(detail, ceiling)
-        or detail.get("solution") is not None or detail.get("solved") is True
-    ):
+    if detail.get("id") == problem_id and (detail.get("solution") is not None or detail.get("solved") is True):
+        raise FocusAlreadySolved(f"Left to Solve ya muestra {problem_id} como resuelto.")
+    if detail.get("id") != problem_id or not eligible(detail, ceiling):
         raise ValueError(f"El problema {problem_id} debe estar abierto y dentro del límite de {ceiling}/100.")
     return detail
 
@@ -2179,7 +2188,39 @@ def unavailable_focus_step(run, step_id, reduction):
         return "Este paso ya está marcado como omitido en el historial local."
     if not (run.root / "reductions" / f"{reduction}.lean").is_file():
         return f"Falta el archivo de la reducción en el checkout local. reductions/{reduction}.lean"
+    if status == "intentado":
+        return "Ya hubo un intento para este paso. Puedes reintentarlo desde el panel si sigue disponible."
     return "Este paso no está disponible en la ficha pública o en el mapa de Left to Solve."
+
+
+def manual_focus_plan(run, problem_id, *, retry, locally_completed=()):
+    step = STEP_ID.fullmatch(problem_id)
+    detail = focus_problem(run.site, problem_id, run.args.max_difficulty, stop=run.stop)
+    routes = focus_routes(
+        run, detail, detail=detail, step_id=problem_id if step else None, retry=retry, locally_completed=locally_completed,
+    )
+    if routes:
+        return routes, "Paso elegido como objetivo exacto." if step else "Problema elegido desde el panel."
+    if detail.get("steps"):
+        solved, _ = focus_map(run)
+        if detail["id"] in solved or problem_id in solved or any(
+            isinstance(item, dict) and item.get("id") == problem_id and item.get("solved") is True
+            for item in detail["steps"]
+        ):
+            raise FocusAlreadySolved(f"Left to Solve ya muestra {problem_id} como resuelto.")
+    message = "Problema seleccionado. No hay objetivos nuevos disponibles en el checkout y el sitio."
+    target = focus_summary(detail)
+    branch = None
+    if step:
+        branch = step[1]
+        target["selected_step"] = problem_id
+        message = unavailable_focus_step(run, problem_id, branch)
+    return [((True, inf, 0, inf), target, branch, [], None)], message
+
+
+def set_focus_repeat(run, authorization):
+    run.focus_repeat = authorization
+    run.activity.focus_update(retry_ticket=authorization[1] if authorization else None, retry_at=None)
 
 
 def requested_focus_plan(run, active=None):
@@ -2187,22 +2228,35 @@ def requested_focus_plan(run, active=None):
         ticket, problem_id = selection["ticket"], selection.get("id")
         if selection.get("mode") == "automatic":
             if clear_focus_selection(run.folder, ticket):
+                set_focus_repeat(run, None)
                 run.activity.focus_update(selection_result={"ticket": ticket, "message": "Selección automática activada."})
                 return []
+            continue
+        if selection.get("mode") == "stop-retries":
+            if clear_focus_selection(run.folder, ticket):
+                message = "La autorización de reintentos ya cambió."
+                if run.focus_repeat and selection.get("stop_retries") == run.focus_repeat[1]:
+                    set_focus_repeat(run, None)
+                    message = "Reintentos desactivados. El intento en curso puede terminar."
+                run.activity.focus_update(selection_result={"ticket": ticket, "message": message})
+                return None
             continue
         retry_ticket, retry_at = run.focus_selection_retry
         if ticket == retry_ticket and time.monotonic() < retry_at:
             return None
-        if problem_id == active:
+        retry = selection.get("retry")
+        if problem_id and problem_id == active:
             if clear_focus_selection(run.folder, ticket):
                 message = "El paso ya está en curso." if STEP_ID.fullmatch(problem_id) else "El problema ya está en curso."
+                if retry == "repeat":
+                    set_focus_repeat(run, (problem_id, ticket))
+                    run.activity.focus_update(mode="manual")
+                    message = "Reintentos activados para el objetivo en curso."
                 run.activity.focus_update(selection_result={"ticket": ticket, "message": message})
                 return None
             continue
-        step = STEP_ID.fullmatch(problem_id or "")
         try:
-            detail = focus_problem(run.site, problem_id or "", run.args.max_difficulty, stop=run.stop)
-            routes = focus_routes(run, detail, detail=detail, **({"step_id": problem_id} if step else {}))
+            routes, message = manual_focus_plan(run, problem_id or "", retry=retry in ("once", "repeat"))
         except OSError as error:
             run.focus_selection_retry = (ticket, time.monotonic() + 30)
             message = f"Consulta aplazada. {short_message(error)}"
@@ -2211,18 +2265,9 @@ def requested_focus_plan(run, active=None):
             return None
         except ValueError as error:
             routes, message = None, str(error)
-        else:
-            message = "Paso elegido como objetivo exacto." if step else "Problema elegido desde el panel."
-            if not routes:
-                message = "Problema seleccionado. No hay objetivos nuevos disponibles en el checkout y el sitio."
-                target = focus_summary(detail)
-                branch = None
-                if step:
-                    branch = step[1]
-                    target["selected_step"] = problem_id
-                    message = unavailable_focus_step(run, problem_id, branch)
-                routes = [((True, inf, 0, inf), target, branch, [], None)]
         if clear_focus_selection(run.folder, ticket):
+            if routes is not None:
+                set_focus_repeat(run, (problem_id, ticket) if retry == "repeat" else None)
             run.activity.focus_update(selection_result={"ticket": ticket, "message": message})
             run.activity.focus_event("Selección", message, goal=problem_id)
             return routes
@@ -2255,15 +2300,22 @@ def completed_focus_route(run, root_id, branch, goals, missing, *, selected_step
     return all(run.previous(item["id"]).get("status") in ("verificado", "enviado") for item in goals)
 
 
+def schedule_focus_retry(run):
+    run.activity.focus_update(status="Reintento programado", retry_at=time.time() + FOCUS_RETRY_DELAY)
+    return time.monotonic() + FOCUS_RETRY_DELAY
+
+
 def run_focus(run):
     profiles = deque(run.args.codex_profiles)
     roles = [SOLVER_ROLE, *TEAM_ROLES[:run.args.equipo - 1]]
     attempted = 0
     selected_id = None
+    retry_at = None
     choice = None
     lookup = None
     attempt_stop = None
     visited = set()
+    locally_completed = set()
     automatic = iter(focus_plans(run))
     rescan_at = 0
     if run.args.problema:
@@ -2273,11 +2325,15 @@ def run_focus(run):
     with ThreadPoolExecutor(max_workers=2) as pool:
         try:
             while not run.stop.is_set() and (not run.args.attempts or attempted < run.args.attempts):
+                repeat_cycle = None
                 if choice is None:
                     choice = requested_focus_plan(run)
                 if choice is not None:
                     routes, choice = choice, None
-                    selected_id = routes[0][1]["id"] if routes else None
+                    target = routes[0][1] if routes else {}
+                    selected_id = target.get("selected_step") or target.get("id")
+                    retry_at = None
+                    locally_completed.clear()
                     run.activity.focus_update(mode="manual" if selected_id else "automatic", goal=None)
                     if selected_id and lookup is not None and not lookup.done():
                         run.discovery_stop.set()
@@ -2287,10 +2343,38 @@ def run_focus(run):
                         run.discovery_stop.clear()
                         automatic = iter(focus_plans(run))
                     if not routes:
+                        rescan_at = 0
                         continue
                 elif selected_id or focus_selection(run.folder):
-                    run.stop.wait(0.5)
-                    continue
+                    if retry_at is not None and run.focus_repeat is None:
+                        retry_at = None
+                        run.activity.focus_update(status="En pausa · reintentos desactivados")
+                    if retry_at is None or time.monotonic() < retry_at or focus_selection(run.folder):
+                        run.stop.wait(0.5)
+                        continue
+                    repeat_cycle = run.focus_repeat
+                    retry_at = None
+                    run.activity.focus_update(status="Comprobando el siguiente reintento", retry_at=None)
+                    try:
+                        routes, message = manual_focus_plan(run, selected_id, retry=True, locally_completed=locally_completed)
+                    except OSError as error:
+                        run.activity.focus_event("Reintento", f"Consulta aplazada. {short_message(error)}", goal=selected_id)
+                        retry_at = schedule_focus_retry(run)
+                        continue
+                    except FocusAlreadySolved as result:
+                        run.activity.focus_event("Reintento", str(result), goal=selected_id)
+                        set_focus_repeat(run, None)
+                        selected_id = None
+                        rescan_at = 0
+                        run.activity.focus_update(status="Objetivo resuelto · buscando otro problema", mode="automatic")
+                        continue
+                    except ValueError as error:
+                        run.activity.focus_event("Reintento", str(error), goal=selected_id)
+                        set_focus_repeat(run, None)
+                        run.activity.focus_update(status="En pausa · objetivo no disponible")
+                        continue
+                    if not routes[0][3]:
+                        run.activity.focus_event("Reintento", message, goal=selected_id)
                 elif rescan_at > time.monotonic():
                     run.stop.wait(0.5)
                     continue
@@ -2310,6 +2394,7 @@ def run_focus(run):
                         continue
                     if routes[0][1]["id"] in visited:
                         continue
+                    locally_completed.clear()
                 root = routes[0][1]
                 root_id = root["id"]
                 selected_step = root.get("selected_step")
@@ -2317,6 +2402,7 @@ def run_focus(run):
                 visited.add(root_id)
                 tried = set()
                 completed = False
+                retryable = False
                 for _, _, branch, goals, missing in routes:
                     members = {key: {"name": name, "task": task, "phase": "en-espera"} for key, name, task in roles}
                     run.activity.focus_update(
@@ -2335,10 +2421,11 @@ def run_focus(run):
                             continue
                         tried.add(item["id"])
                         choice = requested_focus_plan(run, active=active_id)
-                        if choice is not None:
+                        if choice is not None or (repeat_cycle and repeat_cycle != run.focus_repeat):
                             break
                         run.activity.focus_update(goal=item["id"], last_goal=item["id"])
                         run.activity.focus_reset_members()
+                        worked = False
                         while profiles:
                             attempt_stop = threading.Event()
                             work = pool.submit(
@@ -2349,7 +2436,8 @@ def run_focus(run):
                                 run.activity.focus_update(status="Cambiando de objetivo")
                                 attempt_stop.set()
                             try:
-                                attempted += work.result()
+                                worked = work.result()
+                                attempted += worked
                             except RunStopped:
                                 if choice is None:
                                     raise
@@ -2366,21 +2454,32 @@ def run_focus(run):
                         if not profiles:
                             raise BotError("Codex no tiene una cuenta disponible para continuar.")
                         entry = run.previous(item["id"])
+                        if worked and entry.get("status") in ("verificado", "enviado"):
+                            locally_completed.add(item["id"])
+                        retryable |= bool(worked and entry.get("status") == "intentado" and not entry.get("pending_pr"))
                         if entry.get("status") in ("intentado", "omitido"):
                             run.activity.focus_event("Resultado", entry.get("reason") or "Intento guardado.", goal=item["id"])
                         if choice is not None or (run.args.attempts and attempted >= run.args.attempts):
                             break
                     completed = completed_focus_route(run, root_id, branch, goals, missing, selected_step=selected_step)
-                    if choice is not None or completed or (run.args.attempts and attempted >= run.args.attempts):
+                    if choice is not None or completed or (repeat_cycle and repeat_cycle != run.focus_repeat) or (run.args.attempts and attempted >= run.args.attempts):
                         break
+                if run.focus_repeat and run.focus_repeat[0] == active_id:
+                    selected_id = active_id
                 if choice is not None:
                     status = "Cambiando de objetivo"
                 elif completed:
                     result = "Paso elegido verificado" if selected_step else "Prueba o ruta principal verificada"
                     status = f"{result} · buscando otro problema"
                     run.activity.focus_event("Enfoque", status, goal=active_id)
+                    set_focus_repeat(run, None)
                     selected_id = None
+                    rescan_at = 0
+                elif selected_id and run.focus_repeat and retryable and (not run.args.attempts or attempted < run.args.attempts):
+                    retry_at = schedule_focus_retry(run)
+                    status = "Reintento programado"
                 elif selected_id:
+                    set_focus_repeat(run, None)
                     if selected_step:
                         status = "En pausa · paso pendiente" if goals else "En pausa · paso no disponible"
                     else:

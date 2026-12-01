@@ -133,7 +133,7 @@ def focus_selection(folder):
     return selection if isinstance(selection, dict) and isinstance(selection.get("ticket"), str) else None
 
 
-def save_focus_selection(folder, problem=None, *, only_if_empty=False):
+def save_focus_selection(folder, problem=None, *, only_if_empty=False, stop_retries=None):
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / "enfoque-siguiente.json"
     with (folder / "enfoque-seleccion.lock").open("a") as lock:
@@ -141,10 +141,14 @@ def save_focus_selection(folder, problem=None, *, only_if_empty=False):
         if only_if_empty and (current := focus_selection(folder)):
             return current
         selection = {"ticket": str(time.time_ns())}
-        if problem is None:
+        if stop_retries is not None:
+            selection.update(mode="stop-retries", stop_retries=stop_retries)
+        elif problem is None:
             selection["mode"] = "automatic"
         else:
             selection.update(id=problem["id"], title=problem.get("title") or problem["id"], difficulty=problem.get("difficulty"))
+            if problem.get("retry") in ("once", "repeat"):
+                selection["retry"] = problem["retry"]
         temporary = path.with_suffix(".tmp")
         temporary.write_text(json.dumps(selection, ensure_ascii=False), encoding="utf-8")
         temporary.replace(path)
@@ -280,9 +284,13 @@ def handler_for(folder, *, focus=False, search_problems=None, validate_problem_i
                         self.send_json(409, {"error": "La selección ya cambió o el bot la tomó."})
                         return
                     selection = None
-                elif set(data) == {"id"} and isinstance(data["id"], str):
+                elif set(data) in ({"id"}, {"id", "retry"}) and isinstance(data["id"], str):
+                    if "retry" in data and data["retry"] not in ("once", "repeat"):
+                        raise ValueError("La opción de reintento no es válida.")
                     problem_id = validate_problem_id(data["id"].strip())
-                    selection = save_focus_selection(folder, {"id": problem_id})
+                    selection = save_focus_selection(folder, {"id": problem_id, "retry": data.get("retry")})
+                elif set(data) == {"stop_retries"} and isinstance(data["stop_retries"], str):
+                    selection = save_focus_selection(folder, stop_retries=data["stop_retries"])
                 elif data == {"automatic": True} and data["automatic"] is True:
                     selection = save_focus_selection(folder)
                 else:
