@@ -134,6 +134,8 @@ python3 tools/lefttosolve-bot/lefttosolve_bot.py panel-enfoque --repo ../oma-tra
 
 El panel muestra el problema principal, la ruta, los agentes activos, sus sugerencias y los resultados de Lean. También muestra los enlaces a los PR enviados.
 
+En **Elegir problema** puedes buscar por título o pegar un ID principal. La selección queda guardada y tiene prioridad en el siguiente arranque del modo enfoque. Durante una sesión, el bot toma el problema elegido cuando acaba el intento en curso. Si cambias de idea, puedes reemplazarlo o quitarlo desde **Siguiente problema**.
+
 ### Monitor general
 
 A partir de esta versión, el bot guarda el estado de los problemas en curso automáticamente. Deja `ejecutar` abierto y usa otra terminal de Ubuntu para iniciar el panel desde la carpeta del bot.

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import threading
 import time
+from urllib.parse import parse_qs, urlsplit
 
 
 class Activity:
@@ -29,7 +30,7 @@ class Activity:
             "accounts": len(args.codex_profiles), "capacity": len(args.codex_profiles) * args.parallel,
         }
         if getattr(args, "enfoque", False):
-            self.data["focus"] = {"members": {}, "events": []}
+            self.data["focus"] = {"members": {}, "events": [], "ceiling": getattr(args, "max_difficulty", 60)}
             self.data["capacity"] = 1
         self.save()
         try:
@@ -107,6 +108,36 @@ def read_state(path):
         return {}
 
 
+def focus_selection(folder):
+    selection = read_state(folder / "enfoque-siguiente.json")
+    return selection if isinstance(selection, dict) and isinstance(selection.get("ticket"), str) else None
+
+
+def save_focus_selection(folder, problem):
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "enfoque-siguiente.json"
+    with (folder / "enfoque-seleccion.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        selection = {
+            "id": problem["id"], "title": problem["title"], "difficulty": problem["difficulty"],
+            "ticket": str(time.time_ns()),
+        }
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(selection, ensure_ascii=False), encoding="utf-8")
+        temporary.replace(path)
+        return selection
+
+
+def clear_focus_selection(folder, ticket):
+    with (folder / "enfoque-seleccion.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = focus_selection(folder)
+        if current and current["ticket"] == ticket:
+            (folder / "enfoque-siguiente.json").unlink()
+            return True
+        return False
+
+
 def bot_has_lock(path):
     try:
         with path.open("rb") as lock:
@@ -132,10 +163,11 @@ def snapshot(folder):
         {field: entry[field] for field in fields if field in entry}
         for entry in history.values()
     ]
+    activity["next_problem"] = focus_selection(folder)
     return activity
 
 
-def handler_for(folder, *, focus=False):
+def handler_for(folder, *, focus=False, search_problems=None, select_problem=None):
     assets = Path(__file__).with_name("panel")
     focus_assets = Path(__file__).with_name("panel-enfoque")
     focus_home = ("text/html; charset=utf-8", focus_assets / "index.html")
@@ -153,27 +185,87 @@ def handler_for(folder, *, focus=False):
         def log_message(self, format, *args):
             pass
 
-        def do_GET(self):
+        def local_host(self):
             local_hosts = {"localhost", "127.0.0.1"}
             local_hosts.update(f"{host}:{self.server.server_port}" for host in tuple(local_hosts))
-            if self.headers.get("Host") not in local_hosts:
+            return self.headers.get("Host") in local_hosts
+
+        def send_json(self, status, value):
+            self.send_content(status, "application/json; charset=utf-8", json.dumps(value, ensure_ascii=False).encode("utf-8"))
+
+        def focus_ceiling(self):
+            info = read_state(folder / "activity.json")
+            if info.get("running") and bot_has_lock(folder / "lock"):
+                return (info.get("focus") or {}).get("ceiling", 60)
+            return 60
+
+        def do_GET(self):
+            if not self.local_host():
                 self.send_error(403)
                 return
-            path = self.path.split("?", 1)[0]
+            request = urlsplit(self.path)
+            path = request.path
             if path == "/api/estado":
-                mime = "application/json; charset=utf-8"
                 try:
-                    body = json.dumps(snapshot(folder), ensure_ascii=False).encode("utf-8")
+                    state = snapshot(folder)
                 except (OSError, ValueError):
                     self.send_error(503, "No se puede leer el estado del bot")
+                else:
+                    self.send_json(200, state)
+            elif path == "/api/enfoque/problemas" and search_problems:
+                query = parse_qs(request.query).get("q", [""])[0].strip()
+                if len(query) > 240:
+                    self.send_json(400, {"error": "La búsqueda admite hasta 240 caracteres."})
                     return
+                try:
+                    problems = search_problems(query, self.focus_ceiling())
+                except (OSError, ValueError) as error:
+                    self.send_json(503, {"error": str(error)})
+                else:
+                    self.send_json(200, {"items": problems})
             elif path in routes:
                 mime, asset = routes[path]
-                body = asset.read_bytes()
+                self.send_content(200, mime, asset.read_bytes())
             else:
                 self.send_error(404)
+
+        def do_POST(self):
+            if self.path != "/api/enfoque/seleccion" or select_problem is None:
+                self.send_error(501, "Operación POST no disponible")
                 return
-            self.send_response(200)
+            origin = self.headers.get("Origin")
+            if not self.local_host() or origin != f"http://{self.headers['Host']}":
+                self.send_error(403)
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if self.headers.get_content_type() != "application/json" or not 1 <= length <= 2048:
+                    raise ValueError
+                data = json.loads(self.rfile.read(length))
+                if not isinstance(data, dict):
+                    raise ValueError
+            except (OSError, ValueError):
+                self.send_json(400, {"error": "La solicitud de selección no es válida."})
+                return
+            try:
+                if set(data) == {"ticket"} and isinstance(data["ticket"], str):
+                    if not clear_focus_selection(folder, data["ticket"]):
+                        self.send_json(409, {"error": "La selección ya cambió o el bot la tomó."})
+                        return
+                    selection = None
+                elif set(data) == {"id"} and isinstance(data["id"], str):
+                    selection = save_focus_selection(folder, select_problem(data["id"].strip(), self.focus_ceiling()))
+                else:
+                    raise ValueError("Indica el ID de un problema principal.")
+            except OSError as error:
+                self.send_json(503, {"error": str(error)})
+            except ValueError as error:
+                self.send_json(400, {"error": str(error)})
+            else:
+                self.send_json(200, {"next_problem": selection})
+
+        def send_content(self, status, mime, body):
+            self.send_response(status)
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
@@ -189,7 +281,8 @@ def handler_for(folder, *, focus=False):
     return Handler
 
 
-def serve_panel(folder, port, *, focus=False):
-    with ThreadingHTTPServer(("127.0.0.1", port), handler_for(folder, focus=focus)) as server:
+def serve_panel(folder, port, *, focus=False, search_problems=None, select_problem=None):
+    handler = handler_for(folder, focus=focus, search_problems=search_problems, select_problem=select_problem)
+    with ThreadingHTTPServer(("127.0.0.1", port), handler) as server:
         print(f"Panel local: http://localhost:{port} · Ctrl+C para cerrar.", flush=True)
         server.serve_forever()

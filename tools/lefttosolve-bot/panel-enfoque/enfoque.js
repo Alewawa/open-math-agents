@@ -16,6 +16,8 @@ const proofStates = {
 };
 let currentRoot = "";
 let rendered = "";
+let nextProblem = null;
+let selecting = false;
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -44,6 +46,59 @@ function link(label, url, className) {
 
 function problemUrl(id) {
   return "https://lefttosolve.com/p/" + encodeURIComponent(id);
+}
+
+function renderSelection(selection) {
+  nextProblem = selection || null;
+  const row = get("next-problem");
+  row.hidden = !nextProblem;
+  if (nextProblem) {
+    const anchor = get("next-link");
+    anchor.textContent = nextProblem.title === nextProblem.id ? nextProblem.id : nextProblem.title + " · " + nextProblem.id;
+    anchor.href = problemUrl(nextProblem.id);
+  }
+}
+
+async function focusRequest(path, options = {}) {
+  const response = await fetch(path, { ...options, cache: "no-store" });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || "No se pudo completar la consulta.");
+  return data;
+}
+
+async function chooseProblem(payload) {
+  if (selecting) return;
+  selecting = true;
+  const buttons = [...document.querySelectorAll(".selector button")];
+  buttons.forEach((button) => { button.disabled = true; });
+  get("selector-message").textContent = "Comprobando la selección…";
+  try {
+    const data = await focusRequest("/api/enfoque/seleccion", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+    });
+    renderSelection(data.next_problem);
+    get("selector-message").textContent = data.next_problem ? "Selección guardada." : "Selección quitada.";
+    if (payload.id) get("problem-results").replaceChildren();
+  } catch (error) {
+    get("selector-message").textContent = error.message;
+  } finally {
+    selecting = false;
+    buttons.forEach((button) => { button.disabled = false; });
+  }
+}
+
+function renderSearch(items) {
+  get("problem-results").replaceChildren(...items.map((problem) => {
+    const row = element("li", "problem-result");
+    const description = element("div");
+    description.append(element("p", "", problem.title), element("code", "", problem.id + " · " + problem.difficulty + "/100"));
+    const button = element("button", "selector-button", "Elegir");
+    button.type = "button";
+    button.setAttribute("aria-label", "Elegir " + problem.title);
+    button.addEventListener("click", () => chooseProblem({ id: problem.id }));
+    row.append(description, button);
+    return row;
+  }));
 }
 
 function renderMembers(focus, running) {
@@ -87,6 +142,7 @@ function renderEvents(focus) {
 }
 
 function render(data) {
+  if (!selecting) renderSelection(data.next_problem);
   const focus = data.focus || {};
   const root = focus.root || {};
   const goals = Array.isArray(focus.goals) ? focus.goals : [];
@@ -161,6 +217,36 @@ get("copy").addEventListener("click", async () => {
   } catch {
     get("copy-status").textContent = "Selecciona el ID y cópialo desde el panel.";
   }
+});
+
+get("problem-search").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (selecting) return;
+  const button = event.currentTarget.querySelector('button[type="submit"]');
+  if (button.disabled) return;
+  const query = get("problem-query").value.trim();
+  button.disabled = true;
+  get("selector-message").textContent = "Consultando el catálogo…";
+  get("problem-results").replaceChildren();
+  try {
+    const result = await focusRequest("/api/enfoque/problemas?" + new URLSearchParams({ q: query }));
+    renderSearch(result.items);
+    get("selector-message").textContent = result.items.length ? "" : "Sin coincidencias abiertas dentro del límite.";
+  } catch (error) {
+    get("selector-message").textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
+get("pick-id").addEventListener("click", () => {
+  const id = get("problem-query").value.trim();
+  if (id) chooseProblem({ id });
+  else get("selector-message").textContent = "Pega el ID del problema principal.";
+});
+
+get("clear-next").addEventListener("click", () => {
+  if (nextProblem) chooseProblem({ ticket: nextProblem.ticket });
 });
 
 refresh();

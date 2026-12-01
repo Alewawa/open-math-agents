@@ -21,6 +21,22 @@
     <header class="page-heading">
       <div><h1>Enfoque matemático</h1><p id="session">Esperando una sesión en modo enfoque.</p></div>
     </header>
+    <section class="card selector" aria-labelledby="selector-title">
+      <h2 id="selector-title">Elegir problema</h2>
+      <form id="problem-search">
+        <label class="sr-only" for="problem-query">Título o ID del problema principal</label>
+        <input id="problem-query" name="q" type="search" maxlength="240"
+               autocomplete="off" placeholder="Buscar por título o pegar el ID">
+        <button class="selector-button" type="submit">Buscar</button>
+        <button class="selector-button secondary" id="pick-id" type="button">Usar este ID</button>
+      </form>
+      <p id="selector-message" class="empty" role="status"></p>
+      <ul id="problem-results" class="problem-results"></ul>
+      <div id="next-problem" class="chosen" hidden>
+        <div><span class="chosen-label">Siguiente problema</span> <a id="next-link" target="_blank" rel="noopener noreferrer"></a></div>
+        <button class="selector-button secondary" id="clear-next" type="button">Quitar</button>
+      </div>
+    </section>
     <div class="layout">
       <div class="main-column">
         <section class="card objective" aria-labelledby="objective-title">
