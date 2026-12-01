@@ -183,11 +183,12 @@ def snapshot(folder):
         activity.update(running=False, active={}, status="El bot ya no está activo")
     fields = (
         "id", "kind", "difficulty", "points", "account", "time", "updated_at",
-        "status", "reason", "summary", "source", "url", "pending_pr", "desk_note",
+        "status", "reason", "summary", "source", "url", "pending_pr", "desk_note", "artifact",
     )
     activity["active"] = list(activity.get("active", {}).values())
     activity["history"] = [
         {field: entry[field] for field in fields if field in entry}
+        | ({"queued": True} if entry.get("status") == "verificado" and isinstance(entry.get("dispatch"), dict) else {})
         for entry in history.values()
     ]
     activity["next_problem"] = focus_selection(folder)

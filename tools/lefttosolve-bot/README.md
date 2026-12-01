@@ -99,6 +99,22 @@ Si el sitio pausa las reservas, la terminal indica si la causa es la cola genera
 
 ## Verificar antes de reservar
 
+### Seguir trabajando durante una pausa de reservas
+
+```bash
+python3 tools/lefttosolve-bot/lefttosolve_bot.py ejecutar \
+  --repo ../oma-trabajo --modelo gpt-6.2-sol --razonamiento-alto \
+  --perfil-codex "$HOME/.codex-lts-1" --perfil-codex "$HOME/.codex-lts-2" \
+  --paralelo 5 --solo-pasos --max-dificultad 65 --minutos 45 --minutos-lean 0 \
+  --intentos 0 --cola-envios --proponer-reducciones --create-pr --progreso
+```
+
+Con `--cola-envios`, Codex y Lean trabajan localmente. Tras pasar el verificador, el archivo y sus datos de envío quedan guardados en `.oma/lefttosolve-bot`. El monitor general permite filtrar **En cola de envío**. El publicador reintenta los fallos temporales mientras el bot sigue activo y recupera la cola al volver a iniciarlo con la misma opción y checkout. Antes de abrir un PR comprueba de nuevo el objetivo y los PR abiertos, y espera a que Left to Solve conceda una reserva real. `--dejar-notas` requiere una reserva desde el inicio. En el modo de cola, los avances de los intentos se guardan localmente.
+
+`--proponer-reducciones` aparta hasta ocho minutos del presupuesto de Codex para intentar una reducción si la prueba falla y el sitio ofrece un esqueleto válido. El bot guarda solo las reducciones que aprueba Lean. Si el archivo ya existe en `main` o aparece un PR de prueba para ese objetivo, conserva el resultado local y omite el envío duplicado.
+
+### Reserva tardía sin cola persistente
+
 `--reservar-al-verificar` obtiene el enunciado y el esqueleto desde la ficha pública. Antes de usar Codex o Lean, el bot hace una consulta breve a GitHub y pasa a otro objetivo si encuentra un PR abierto que contiene el archivo exacto. El panel muestra el enlace y conserva cualquier prueba local. Si esa consulta falla, el trabajo local puede continuar con los objetivos sin un PR conocido. Con `--create-pr`, el bot vuelve a comprobar GitHub y solicita la reserva exacta solo si puede publicar. Si GitHub falla durante el envío, la prueba queda guardada. [Guía de Left to Solve](https://lefttosolve.com/join.txt)
 
 ```bash

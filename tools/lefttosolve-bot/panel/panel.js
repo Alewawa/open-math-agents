@@ -133,7 +133,8 @@ function renderHistory() {
   const query = elements.search.value.trim().toLowerCase();
   const status = elements["status-filter"].value;
   const matching = history.filter(item => {
-    const matchesStatus = status === "pr-pendiente" ? Boolean(item.pending_pr) : item.status === status;
+    const matchesStatus = status === "en-cola" ? item.queued
+      : status === "pr-pendiente" ? Boolean(item.pending_pr) : item.status === status;
     return (!query || item.id.toLowerCase().includes(query)) && (!status || matchesStatus);
   });
   const opened = new Set(
@@ -144,7 +145,11 @@ function renderHistory() {
     const result = element("td");
     const outcome = item.pending_pr ? "pr-pendiente" : item.status === "pr-pendiente" ? "" : item.status;
     const [label, tone] = outcomes[outcome] || ["Registrado", "neutral"];
-    result.append(pill(label, tone));
+    if (item.queued) {
+      result.append(pill(item.artifact ? "Reducción en cola" : "Prueba en cola", "neutral"));
+    } else {
+      result.append(pill(label, tone));
+    }
     const pr = link(item.pending_pr || item.url, "Ver PR en GitHub", "pr-link", "github.com");
     if (pr) result.append(pr);
     const details = detailsFor(item);
