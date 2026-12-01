@@ -11,6 +11,7 @@ const outcomes = {
   verificado: ["Verificado", "verified"],
   omitido: ["Omitido", "skipped"],
   intentado: ["Intentado", "neutral"],
+  "pr-pendiente": ["PR abierto", "skipped"],
 };
 const dateFormat = new Intl.DateTimeFormat("es-PE", { dateStyle: "medium", timeStyle: "short" });
 const pageSize = 30;
@@ -125,18 +126,20 @@ function detailsFor(item) {
 function renderHistory() {
   const query = elements.search.value.trim().toLowerCase();
   const status = elements["status-filter"].value;
-  const matching = history.filter(item =>
-    (!query || item.id.toLowerCase().includes(query)) && (!status || item.status === status),
-  );
+  const matching = history.filter(item => {
+    const matchesStatus = status === "pr-pendiente" ? Boolean(item.pending_pr) : item.status === status;
+    return (!query || item.id.toLowerCase().includes(query)) && (!status || matchesStatus);
+  });
   const opened = new Set(
     Array.from(elements["history-items"].querySelectorAll("details[open]"), node => node.dataset.problem),
   );
   const rows = matching.slice(0, limit).map(item => {
     const row = element("tr");
     const result = element("td");
-    const [label, tone] = outcomes[item.status] || ["Registrado", "neutral"];
+    const outcome = item.pending_pr ? "pr-pendiente" : item.status === "pr-pendiente" ? "" : item.status;
+    const [label, tone] = outcomes[outcome] || ["Registrado", "neutral"];
     result.append(pill(label, tone));
-    const pr = link(item.url, "Ver PR en GitHub", "pr-link", "github.com");
+    const pr = link(item.pending_pr || item.url, "Ver PR en GitHub", "pr-link", "github.com");
     if (pr) result.append(pr);
     const details = detailsFor(item);
     if (details) {

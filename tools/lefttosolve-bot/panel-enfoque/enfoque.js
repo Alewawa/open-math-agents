@@ -177,8 +177,9 @@ function render(data) {
   if (rendered === next) return;
   rendered = next;
   const statuses = new Map(history.map((entry) => [entry.id, entry.status]));
-  const pullRequests = new Map(history.filter((entry) => /^https:\/\/github\.com\/lefttosolve2\/open-math-agents\/pull\/\d+$/.test(entry.url || ""))
-    .map((entry) => [entry.id, entry.url]));
+  const pending = new Set(history.filter((entry) => entry.pending_pr).map((entry) => entry.id));
+  const pullRequests = new Map(history.map((entry) => [entry.id, entry.pending_pr || entry.url])
+    .filter(([, url]) => /^https:\/\/github\.com\/lefttosolve2\/open-math-agents\/pull\/\d+$/.test(url || "")));
   const active = new Map(phases.map((entry) => [entry.id, entry]));
   currentRoot = typeof root.id === "string" ? root.id : "";
   get("session").textContent = data.focus
@@ -202,10 +203,11 @@ function render(data) {
   get("goals").replaceChildren(...goals.map((id) => {
     const row = element("li", "goal");
     const phase = active.get(id);
-    const state = phase ? [phase.phase, "working"] : proofStates[statuses.get(id)] || ["En cola", "waiting"];
+    const state = phase ? [phase.phase, "working"] : pending.has(id) ? ["PR abierto", "waiting"]
+      : proofStates[statuses.get(id)] || ["En cola", "waiting"];
     const badge = chip(...state);
     const pr = pullRequests.get(id);
-    if (pr && statuses.get(id) === "enviado") {
+    if (pr && !phase && (pending.has(id) || statuses.get(id) === "enviado")) {
       const openPr = link("", pr, "pr-link");
       openPr.append(badge);
       row.append(link(id, problemUrl(id), "mono"), openPr);

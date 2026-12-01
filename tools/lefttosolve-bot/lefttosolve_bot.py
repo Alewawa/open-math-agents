@@ -38,6 +38,7 @@ SITE_RETRY_DELAYS = (3, 10, 25)
 SITE_TRANSIENT_CURL = {5, 6, 7, 16, 18, 28, 35, 52, 55, 56, 92}
 GITHUB_RETRY_DELAYS = (5, 15, 30)
 GITHUB_PUBLICATION_COOLDOWN = 60
+GITHUB_PREFLIGHT_INTERVAL = 60
 PUBLICATION_RETRY_DELAY = 60
 MAX_PUBLICATION_RETRIES = 2
 OWN_PR_CACHE_SECONDS = 60
@@ -47,6 +48,12 @@ GITHUB_TRANSIENT = re.compile(
     r"|\brate limit\b|i/o timeout|TLS handshake timeout|connection reset|connection refused"
     r"|temporary failure|could not resolve host|unexpected (?:end of JSON input|EOF)",
     re.IGNORECASE,
+)
+GITHUB_PROOF_DIFF = re.compile(
+    r"^diff --git [^\n]+ b/(proofs/[A-Za-z0-9_.'-]+\.lean)\n"
+    r"(?:(?!diff --git |@@|--- )[^\n]*\n){0,8}"
+    r"--- (?:a/[^\n]+|/dev/null)\n\+\+\+ b/\1$",
+    re.M,
 )
 PROBLEM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.'-]{0,239}")
 STEP_SUFFIX = re.compile(r"(?:\.R[0-9]{1,2}\.H[1-4])+")
@@ -169,6 +176,10 @@ class CodexError(BotError):
 
 
 class GitHubUnavailable(BotError):
+    pass
+
+
+class GitHubProofUnconfirmed(GitHubUnavailable):
     pass
 
 
@@ -438,12 +449,13 @@ def reduction_steps(run, parent, *, detail=None):
         }
 
 
-def gh_json(endpoint, *args, cwd=None, stop=None):
-    for delay in (*GITHUB_RETRY_DELAYS, None):
+def gh_json(endpoint, *args, cwd=None, stop=None, quick=False):
+    delays = (None,) if quick else (*GITHUB_RETRY_DELAYS, None)
+    for delay in delays:
         if endpoint == "search/issues":
             github_search.wait(stop)
         try:
-            response = command(["gh", "api", endpoint, *args], cwd, timeout=50, check=False, stop=stop)
+            response = command(["gh", "api", endpoint, *args], cwd, timeout=8 if quick else 50, check=False, stop=stop)
         except CommandTimeout:
             issue = "GitHub tardó demasiado en responder"
         else:
@@ -460,7 +472,8 @@ def gh_json(endpoint, *args, cwd=None, stop=None):
                     return payload
                 issue = "GitHub devolvió una respuesta JSON vacía o incompleta"
         if delay is None:
-            raise GitHubUnavailable(f"GitHub sigue sin responder tras varios intentos. {issue}")
+            message = "GitHub no pudo confirmar la consulta." if quick else "GitHub sigue sin responder tras varios intentos."
+            raise GitHubUnavailable(f"{message} {issue}")
         if "429" in issue or "rate limit" in issue.lower():
             delay = max(delay, 60)
         say(f"GitHub · {issue}. Reintento en {delay} s.")
@@ -480,12 +493,12 @@ class OpenProofPR:
         return f"https://github.com/{UPSTREAM}/pull/{self.number}"
 
 
-def pr_proof_paths(number, *, stop=None):
+def pr_proof_paths(number, *, stop=None, quick=False):
     paths = set()
     # GitHub limita este endpoint a 3000 archivos. Una lista truncada no demuestra ausencia.
-    for page in range(1, 31):
+    for page in range(1, 2 if quick else 31):
         files = gh_json(
-            f"repos/{UPSTREAM}/pulls/{number}/files?per_page=100&page={page}", stop=stop,
+            f"repos/{UPSTREAM}/pulls/{number}/files?per_page=100&page={page}", stop=stop, quick=quick,
         )
         if not isinstance(files, list) or any(
             not isinstance(file, dict) or not isinstance(file.get("filename"), str) or not isinstance(file.get("status"), str)
@@ -499,19 +512,30 @@ def pr_proof_paths(number, *, stop=None):
     raise GitHubUnavailable("GitHub limitó la lista de archivos de un PR.")
 
 
-def find_pending_proofs(problem_ids, *, stop=None):
+def pr_diff_proof_paths(number, *, stop=None):
+    try:
+        result = command([
+            "gh", "api", f"repos/{UPSTREAM}/pulls/{number}",
+            "-H", "Accept: application/vnd.github.v3.diff",
+        ], timeout=8, check=False, stop=stop)
+    except CommandTimeout:
+        return set()
+    return set(GITHUB_PROOF_DIFF.findall(result.stdout)) if result.returncode == 0 else set()
+
+
+def find_pending_proofs(problem_ids, *, stop=None, quick=False):
     if not problem_ids:
         return {}
     quoted = [f'"{problem_id}"' for problem_id in problem_ids]
     titles = " OR ".join(quoted)
     if len(quoted) > 1 and len(titles) > 185:
         midpoint = len(quoted) // 2
-        return find_pending_proofs(problem_ids[:midpoint], stop=stop) | find_pending_proofs(problem_ids[midpoint:], stop=stop)
+        return find_pending_proofs(problem_ids[:midpoint], stop=stop, quick=quick) | find_pending_proofs(problem_ids[midpoint:], stop=stop, quick=quick)
     selector = titles if len(quoted) == 1 else f"({titles})"
     search = gh_json(
         "search/issues", "--method", "GET", "-F", "per_page=100",
         "-F", "advanced_search=true", "-f",
-        f"q=repo:{UPSTREAM} is:pr is:open base:main in:title,body {selector}", stop=stop,
+        f"q=repo:{UPSTREAM} is:pr is:open base:main in:title,body {selector}", stop=stop, quick=quick,
     )
     if (
         not isinstance(search, dict) or not isinstance(search.get("items"), list)
@@ -524,17 +548,34 @@ def find_pending_proofs(problem_ids, *, stop=None):
             raise GitHubUnavailable("GitHub no pudo confirmar los PR de este objetivo.")
         found = {}
         for problem_id in problem_ids:
-            found.update(find_pending_proofs([problem_id], stop=stop))
+            found.update(find_pending_proofs([problem_id], stop=stop, quick=quick))
         return found
     remaining = {f"proofs/{problem_id}.lean": problem_id for problem_id in problem_ids}
     found = {}
     for item in items:
         if not isinstance(item, dict) or not isinstance(item.get("title"), str) or type(item.get("number")) is not int:
             raise GitHubUnavailable("GitHub devolvió un resultado de búsqueda de PR incompleto.")
+    if quick:
+        items = sorted(items, key=lambda item: item["title"].strip() not in problem_ids)
+    for index, item in enumerate(items):
+        if quick and index == 3:
+            raise GitHubUnavailable("Quedan candidatos de PR por confirmar en la comprobación de publicación.")
         if item.get("state") == "closed":
             continue
         pr = OpenProofPR(item["number"], (item.get("user") or {}).get("login") or "")
-        for path in remaining.keys() & pr_proof_paths(pr.number, stop=stop):
+        try:
+            paths = pr_proof_paths(pr.number, stop=stop, quick=quick)
+        except GitHubUnavailable as error:
+            if not quick:
+                raise
+            paths = pr_diff_proof_paths(pr.number, stop=stop)
+            if not remaining.keys() & paths:
+                if item["title"].strip() in problem_ids:
+                    raise GitHubProofUnconfirmed(
+                        f"Objetivo aplazado. GitHub todavía no confirma el archivo de {pr.url}.",
+                    ) from error
+                raise
+        for path in remaining.keys() & paths:
             found[remaining.pop(path)] = pr
         if not remaining:
             break
@@ -545,8 +586,8 @@ def pending_group(problem_ids, *, stop=None):
     return set(find_pending_proofs(problem_ids, stop=stop))
 
 
-def pending(problem_id, *, stop=None):
-    return find_pending_proofs([problem_id], stop=stop).get(problem_id)
+def pending(problem_id, *, stop=None, quick=False):
+    return find_pending_proofs([problem_id], stop=stop, quick=quick).get(problem_id)
 
 
 def own_open_proof(run, problem_id):
@@ -944,6 +985,8 @@ class Run:
     discovery_stop: threading.Event = field(default_factory=threading.Event, init=False)
     publisher: "Publisher | None" = field(default=None, init=False)
     github_retry_at: float = field(default=0, init=False)
+    github_preflight_retry_at: float = field(default=0, init=False)
+    github_preflight_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
     own_pr_owner: str = field(default="", init=False)
     own_pr_checked_until: float = field(default=0, init=False)
     own_pr_files: dict = field(default_factory=dict, init=False)
@@ -995,6 +1038,8 @@ def previous_rounds(run, problem_id, signature):
 def should_attempt(run, problem_id):
     previous = run.previous(problem_id)
     if not previous:
+        return True
+    if previous.get("status") == "pr-pendiente":
         return True
     if previous.get("status") == "verificado":
         return run.args.create_pr and (run.folder / "verified" / f"{problem_id}.lean").is_file()
@@ -1152,6 +1197,50 @@ def reserve(run, item, *, wait_for_capacity=True):
             yield assigned, lease
 
 
+def mark_open_proof(run, entry, pr):
+    owner = run.user.get("login") or entry.get("pr_head", "").partition(":")[0]
+    if owner and pr.author.casefold() == owner.casefold():
+        entry.pop("pending_pr", None)
+        entry.update(status="enviado", url=pr.url, reason="Ya tienes un PR abierto para este objetivo.")
+    else:
+        entry.update(pending_pr=pr.url, reason=f"Hay un PR de prueba pendiente para este objetivo. {pr.url}")
+    run.activity.focus_event("GitHub", f"Ya hay un PR abierto para el archivo de prueba. {pr.url}", goal=entry["id"])
+
+
+def preflight_open_proof(run, item, entry, account):
+    problem_id = item["id"]
+    with run.github_preflight_lock:
+        if run.stop.is_set():
+            raise RunStopped
+        if time.monotonic() < run.github_preflight_retry_at:
+            return bool(entry.get("pending_pr"))
+        run.activity.phase(problem_id, "Comprobando PR abiertos en GitHub")
+        try:
+            pr = pending(problem_id, stop=run.stop, quick=True)
+        except GitHubProofUnconfirmed as error:
+            say(f"{problem_id} · {error}")
+            run.activity.focus_event("GitHub", str(error), goal=problem_id)
+            return True
+        except BotError as error:
+            run.github_preflight_retry_at = time.monotonic() + GITHUB_PREFLIGHT_INTERVAL
+            say(f"GitHub · consulta previa aplazada. {short_message(error)}")
+            return bool(entry.get("pending_pr"))
+    if not pr:
+        if entry.pop("pending_pr", None):
+            if entry.get("reason", "").startswith("Hay un PR de prueba pendiente"):
+                entry.pop("reason")
+            run.record(entry)
+        return False
+    if not entry:
+        entry.update(id=problem_id, status="pr-pendiente", time=time.time(), account=account, **{
+            key: item[key] for key in ("kind", "difficulty", "points", "reduction") if key in item
+        })
+    mark_open_proof(run, entry, pr)
+    run.record(entry)
+    say(f"{problem_id} · PR ya abierto. {pr.url}")
+    return True
+
+
 def submit_verified(run, item, entry, proof, folder, signature, lease=None):
     problem_id = item["id"]
     late_reservation = lease is None
@@ -1181,12 +1270,9 @@ def submit_verified(run, item, entry, proof, folder, signature, lease=None):
                 or own_open_proof(run, problem_id)
             )
             if previous_pr:
-                if previous_pr.author.casefold() == run.user["login"].casefold():
-                    entry.update(status="enviado", url=previous_pr.url)
-                    entry["reason"] = "Ya tienes un PR abierto para este objetivo."
-                else:
-                    entry["reason"] = f"Hay un PR de prueba pendiente para este objetivo. {previous_pr.url}"
+                mark_open_proof(run, entry, previous_pr)
                 return
+            entry.pop("pending_pr", None)
             if late_reservation:
                 reservation = stack.enter_context(reserve(run, item, wait_for_capacity=False))
                 if reservation is None:
@@ -1451,6 +1537,10 @@ def attempt(run, item, profile):
         saved = previous.get("status") == "verificado"
         if getattr(args, "action", None) == "enviar-pendientes" and not saved:
             return False
+        account = args.codex_profiles.index(profile) + 1
+        if late_reservation and preflight_open_proof(run, item, previous, account):
+            return False
+        last_pr_check = time.monotonic()
         skeleton = assigned.get("skeleton")
         if not isinstance(skeleton, str) or not skeleton.startswith("import "):
             if not focused:
@@ -1471,7 +1561,6 @@ def attempt(run, item, profile):
             "id": problem_id, "time": time.time(), "status": "intentado", "model": args.model,
             "target": signature, "advances": bool(history),
         }
-        account = args.codex_profiles.index(profile) + 1
         assigned_points = assigned.get("points")
         score = assigned_points if step and type(assigned_points) is int and assigned_points > 0 else item.get("points")
         entry.update(account=account, kind=item["kind"], difficulty=item["difficulty"], points=score)
@@ -1646,6 +1735,10 @@ def attempt(run, item, profile):
                     if gained_advice:
                         continue
                     break
+                if late_reservation and time.monotonic() - last_pr_check >= GITHUB_PREFLIGHT_INTERVAL:
+                    if preflight_open_proof(run, item, entry, account):
+                        return False
+                    last_pr_check = time.monotonic()
                 progress.show("Prueba en cola para Lean")
                 queued_at = time.monotonic()
                 try:
@@ -2172,7 +2265,7 @@ def run_workers(run):
     if late_reservation and not send_only:
         say("Verificación local antes de reservar.")
         if run.args.create_pr:
-            say("GitHub se comprobará al publicar una prueba verificada.")
+            say("GitHub se comprueba antes del trabajo local y antes de publicar.")
     if run.args.modo_rapido:
         say("Modo rápido solicitado para las sesiones de Codex.")
     with ExitStack() as stack:
