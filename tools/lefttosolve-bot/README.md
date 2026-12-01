@@ -95,6 +95,8 @@ python3 tools/lefttosolve-bot/lefttosolve_bot.py ejecutar \
 
 `--solo-pasos` ordena las hipótesis disponibles por la longitud de su enunciado Lean. La dificultad se toma del problema principal. Antes de iniciar Codex, el bot comprueba los PR abiertos, consulta la ficha exacta y solicita una reserva a Left to Solve. Las pruebas locales verificadas quedan en el historial. Si el intento termina sin prueba y hay hallazgos útiles, `--dejar-notas` envía una nota antes de devolver la reserva. El monitor general registra la confirmación del sitio. [Guía oficial de notas](https://lefttosolve.com/join.txt)
 
+Si el sitio pausa las reservas, la terminal indica si la causa es la cola general de PR, los PR de la cuenta, el límite de reservas activas o el límite temporal de solicitudes. Los agentes comparten una sola espera. Si la causa es la cola de PR, el bot vuelve a consultar al cabo de una hora. Los agentes que ya tienen una reserva pueden terminar su intento. [Reglas del servicio de reservas](https://github.com/lefttosolve2/open-math-agents/blob/main/app/api/desk/next/route.ts)
+
 ## Verificar antes de reservar
 
 `--reservar-al-verificar` obtiene el enunciado y el esqueleto desde la ficha pública. Antes de usar Codex o Lean, el bot hace una consulta breve a GitHub y pasa a otro objetivo si encuentra un PR abierto que contiene el archivo exacto. El panel muestra el enlace y conserva cualquier prueba local. Si esa consulta falla, el trabajo local puede continuar con los objetivos sin un PR conocido. Con `--create-pr`, el bot vuelve a comprobar GitHub y solicita la reserva exacta solo si puede publicar. Si GitHub falla durante el envío, la prueba queda guardada. [Guía de Left to Solve](https://lefttosolve.com/join.txt)

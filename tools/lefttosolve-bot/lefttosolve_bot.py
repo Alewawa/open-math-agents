@@ -38,6 +38,8 @@ MAX_PROFILES = 2
 FILE_CREDENTIALS = 'cli_auth_credentials_store="file"'
 SITE_RETRY_DELAYS = (3, 10, 25)
 SITE_TRANSIENT_CURL = {5, 6, 7, 16, 18, 28, 35, 52, 55, 56, 92}
+DESK_RETRY_DELAY = 60
+DESK_PR_QUEUE_DELAY = 3600
 GITHUB_RETRY_DELAYS = (5, 15, 30)
 GITHUB_PUBLICATION_COOLDOWN = 60
 GITHUB_PREFLIGHT_INTERVAL = 60
@@ -719,10 +721,11 @@ class ProblemProgress:
 
 
 class Lease(ProblemProgress):
-    def __init__(self, site, token, problem_id, *, progress=False, activity=None):
+    def __init__(self, site, token, problem_id, *, progress=False, activity=None, on_release=None):
         super().__init__(problem_id, progress=progress, activity=activity)
         self.site = site
         self.token = token
+        self.on_release = on_release
         self.finished = threading.Event()
         self.thread = threading.Thread(target=self.heartbeat, daemon=True)
 
@@ -754,7 +757,11 @@ class Lease(ProblemProgress):
     def __exit__(self, *_):
         self.finished.set()
         self.thread.join()
-        if self.token.startswith("offline-") or self.settled.is_set():
+        if self.token.startswith("offline-"):
+            return
+        if self.settled.is_set():
+            if self.on_release:
+                self.on_release()
             return
         try:
             status, _ = self.site.request(
@@ -762,6 +769,8 @@ class Lease(ProblemProgress):
             )
             if status not in (200, 204, 410):
                 say(f"El desk no confirmó la liberación de {self.problem_id} (HTTP {status}).")
+            elif self.on_release:
+                self.on_release()
         except BotError:
             say(f"No se pudo liberar {self.problem_id}. La reserva caducará.")
 
@@ -992,6 +1001,13 @@ def publish(root, user, entry, proof, folder, *, remember_head=None, stop=None):
     raise BotError(message)
 
 
+@dataclass(frozen=True)
+class DeskPause:
+    error: str
+    message: str
+    until: float
+
+
 @dataclass
 class Run:
     args: argparse.Namespace
@@ -1004,6 +1020,8 @@ class Run:
     checker_lock: threading.Lock = field(default_factory=threading.Lock)
     publish_lock: threading.Lock = field(default_factory=threading.Lock)
     stop: threading.Event = field(default_factory=threading.Event)
+    desk_changed: threading.Condition = field(default_factory=threading.Condition, init=False)
+    desk_pause: DeskPause | None = field(default=None, init=False)
     discovery_stop: threading.Event = field(default_factory=threading.Event, init=False)
     publisher: "Publisher | None" = field(default=None, init=False)
     github_retry_at: float = field(default=0, init=False)
@@ -1020,6 +1038,12 @@ class Run:
 
     def __post_init__(self):
         self.activity = Activity(self.folder)
+
+    def reservation_released(self):
+        with self.desk_changed:
+            if self.desk_pause and self.desk_pause.error == "too_many_leases":
+                self.desk_pause = None
+                self.desk_changed.notify_all()
 
     def previous(self, problem_id):
         with self.state_lock:
@@ -1094,21 +1118,58 @@ def save_near_proof(run, entry, proof, diagnostic, next_step, resumed_digest):
     run.record(entry)
 
 
+def reservation_pause(status, assigned):
+    error = assigned.get("error")
+    delay = DESK_RETRY_DELAY
+    if error in ("queue_full", "too_many_waiting"):
+        if error == "queue_full":
+            message, count = "cola general de PR llena", assigned.get("open")
+        else:
+            message, count = "demasiados PR de la cuenta esperando veredicto", assigned.get("waiting")
+        cap = assigned.get("cap")
+        if type(count) is int and type(cap) is int:
+            message += f" ({count} PR, límite {cap})"
+        delay = DESK_PR_QUEUE_DELAY
+    elif error == "too_many_leases":
+        message = "límite de reservas activas alcanzado"
+        if type(assigned.get("limit")) is int:
+            message += f" ({assigned['limit']} por cuenta de GitHub)"
+    elif status == 429 or error == "rate_limited":
+        error = "rate_limited"
+        message = "límite temporal de solicitudes al pedir reserva (HTTP 429)"
+    else:
+        return None
+    return DeskPause(error, message, time.monotonic() + delay)
+
+
 def take_problem(run, item, *, wait_for_capacity=True, stop=None):
     stop = run.stop if stop is None else stop
     problem_id = item["id"]
-    while not stop.is_set():
-        status, assigned = run.site.json(
-            "/api/desk/next", handle=run.user["login"], agent="codex", kind=item["kind"],
-            problem=problem_id, exact=1, event=0, stop=stop,
-        )
-        if status != 429 and assigned.get("error") != "too_many_leases":
-            return status, assigned
-        if not wait_for_capacity:
-            return 429, assigned
-        run.activity.phase(problem_id, "Esperando una reserva")
-        say(f"{problem_id} · el sitio limitó las reservas. Reintento en un minuto.")
-        stop.wait(60)
+    observed = None
+    with run.desk_changed:
+        while not stop.is_set():
+            pause = run.desk_pause
+            remaining = pause.until - time.monotonic() if pause else 0
+            if remaining > 0:
+                if not wait_for_capacity:
+                    return 429, {"error": pause.error}
+                if pause != observed:
+                    run.activity.phase(problem_id, f"Reserva pausada · {pause.message}")
+                    observed = pause
+                run.desk_changed.wait(min(1, remaining))
+                continue
+            run.activity.phase(problem_id, "Reservando en Left to Solve")
+            status, assigned = run.site.json(
+                "/api/desk/next", handle=run.user["login"], agent="codex", kind=item["kind"],
+                problem=problem_id, exact=1, event=0, stop=stop,
+            )
+            run.desk_pause = pause = reservation_pause(status, assigned)
+            if pause is None:
+                return status, assigned
+            delay = "una hora" if pause.error in ("queue_full", "too_many_waiting") else "un minuto"
+            say(f"Left to Solve · {pause.message}. Próxima consulta compartida en {delay}.")
+            if not wait_for_capacity:
+                return 429, assigned
     raise RunStopped
 
 
@@ -1216,7 +1277,8 @@ def reserve(run, item, *, wait_for_capacity=True, stop=None):
         matches = all(reported.get(key) == item[key] for key in ("kind", "parent", "reduction"))
     else:
         matches = eligible(reported, run.args.max_difficulty)
-    with Lease(run.site, token, problem_id, progress=run.args.progreso, activity=run.activity) as lease:
+    with Lease(run.site, token, problem_id, progress=run.args.progreso, activity=run.activity,
+               on_release=run.reservation_released) as lease:
         if (
             reported.get("id") != problem_id or not matches
             or assigned.get("file") != relative or assigned.get("othersWorking") != 0
