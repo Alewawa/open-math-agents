@@ -40,6 +40,7 @@ GITHUB_RETRY_DELAYS = (5, 15, 30)
 GITHUB_PUBLICATION_COOLDOWN = 60
 PUBLICATION_RETRY_DELAY = 60
 MAX_PUBLICATION_RETRIES = 2
+OWN_PR_CACHE_SECONDS = 60
 GITHUB_TRANSIENT = re.compile(
     r"\b(?:HTTP(?:/[\d.]+)? (?:408|429|5\d\d)|(?:returned error|status code):? (?:408|429|5\d\d))\b"
     r"|\brate limit\b|i/o timeout|TLS handshake timeout|connection reset|connection refused"
@@ -437,17 +438,48 @@ def gh_json(endpoint, *args, cwd=None, stop=None):
             raise RunStopped
 
 
-def pending_group(problem_ids, *, stop=None):
+@dataclass(frozen=True)
+class OpenProofPR:
+    number: int
+    author: str = ""
+
+    @property
+    def url(self):
+        return f"https://github.com/{UPSTREAM}/pull/{self.number}"
+
+
+def pr_proof_paths(number, *, stop=None):
+    paths = set()
+    # GitHub limita este endpoint a 3000 archivos. Una lista truncada no demuestra ausencia.
+    for page in range(1, 31):
+        files = gh_json(
+            f"repos/{UPSTREAM}/pulls/{number}/files?per_page=100&page={page}", stop=stop,
+        )
+        if not isinstance(files, list) or any(
+            not isinstance(file, dict) or not isinstance(file.get("filename"), str) or not isinstance(file.get("status"), str)
+            for file in files
+        ):
+            raise GitHubUnavailable("GitHub devolvió una lista de archivos de PR incompleta.")
+        paths.update(file["filename"] for file in files if file["status"] != "removed"
+                     and file["filename"].startswith("proofs/"))
+        if len(files) < 100:
+            return paths
+    raise GitHubUnavailable("GitHub limitó la lista de archivos de un PR.")
+
+
+def find_pending_proofs(problem_ids, *, stop=None):
+    if not problem_ids:
+        return {}
     quoted = [f'"{problem_id}"' for problem_id in problem_ids]
     titles = " OR ".join(quoted)
     if len(quoted) > 1 and len(titles) > 185:
         midpoint = len(quoted) // 2
-        return pending_group(problem_ids[:midpoint], stop=stop) | pending_group(problem_ids[midpoint:], stop=stop)
+        return find_pending_proofs(problem_ids[:midpoint], stop=stop) | find_pending_proofs(problem_ids[midpoint:], stop=stop)
     selector = titles if len(quoted) == 1 else f"({titles})"
     search = gh_json(
         "search/issues", "--method", "GET", "-F", "per_page=100",
         "-F", "advanced_search=true", "-f",
-        f"q=repo:{UPSTREAM} is:pr is:open base:main in:title {selector}", stop=stop,
+        f"q=repo:{UPSTREAM} is:pr is:open base:main in:title,body {selector}", stop=stop,
     )
     if (
         not isinstance(search, dict) or not isinstance(search.get("items"), list)
@@ -458,36 +490,109 @@ def pending_group(problem_ids, *, stop=None):
     if search["incomplete_results"] or search["total_count"] > len(items):
         if len(problem_ids) == 1:
             raise GitHubUnavailable("GitHub no pudo confirmar los PR de este objetivo.")
-        return {problem_id for problem_id in problem_ids if pending(problem_id, stop=stop)}
-    patterns = {
-        problem_id: re.compile(r"(?<![A-Za-z0-9_.-])" + re.escape(problem_id) + r"(?![A-Za-z0-9_.-])", re.I)
-        for problem_id in problem_ids
-    }
-    found = set()
+        found = {}
+        for problem_id in problem_ids:
+            found.update(find_pending_proofs([problem_id], stop=stop))
+        return found
+    remaining = {f"proofs/{problem_id}.lean": problem_id for problem_id in problem_ids}
+    found = {}
     for item in items:
         if not isinstance(item, dict) or not isinstance(item.get("title"), str) or type(item.get("number")) is not int:
             raise GitHubUnavailable("GitHub devolvió un resultado de búsqueda de PR incompleto.")
-        matches = [problem_id for problem_id in patterns.keys() - found if patterns[problem_id].search(item["title"])]
-        if not matches:
+        if item.get("state") == "closed":
             continue
-        files = gh_json(f"repos/{UPSTREAM}/pulls/{item['number']}/files?per_page=100", stop=stop)
-        if not isinstance(files, list) or any(
-            not isinstance(file, dict) or not isinstance(file.get("filename"), str) or not isinstance(file.get("status"), str)
-            for file in files
-        ):
-            raise GitHubUnavailable("GitHub devolvió una lista de archivos de PR incompleta.")
-        if len(files) == 100:
-            found.update(matches)
-        else:
-            paths = {file["filename"] for file in files if file["status"] != "removed"}
-            found.update(problem_id for problem_id in matches if f"proofs/{problem_id}.lean" in paths)
-        if len(found) == len(problem_ids):
+        pr = OpenProofPR(item["number"], (item.get("user") or {}).get("login") or "")
+        for path in remaining.keys() & pr_proof_paths(pr.number, stop=stop):
+            found[remaining.pop(path)] = pr
+        if not remaining:
             break
     return found
 
 
+def pending_group(problem_ids, *, stop=None):
+    return set(find_pending_proofs(problem_ids, stop=stop))
+
+
 def pending(problem_id, *, stop=None):
-    return problem_id in pending_group([problem_id], stop=stop)
+    return find_pending_proofs([problem_id], stop=stop).get(problem_id)
+
+
+def own_open_proof(run, problem_id):
+    owner = run.user["login"]
+    if run.own_pr_owner != owner or time.monotonic() >= run.own_pr_checked_until:
+        found = {}
+        active = {}
+        for page in range(1, 11):
+            search = gh_json(
+                "search/issues", "--method", "GET", "-F", "per_page=100", "-F", f"page={page}",
+                "-f", f"q=repo:{UPSTREAM} is:pr is:open base:main author:{owner}", stop=run.stop,
+            )
+            if (
+                not isinstance(search, dict) or search.get("incomplete_results") is not False
+                or type(search.get("total_count")) is not int or not isinstance(search.get("items"), list)
+            ):
+                raise GitHubUnavailable("GitHub devolvió una búsqueda incompleta de tus PR abiertos.")
+            items = search["items"]
+            if not items and search["total_count"] > (page - 1) * 100:
+                raise GitHubUnavailable("GitHub omitió una página de tus PR abiertos.")
+            for item in items:
+                if not isinstance(item, dict) or type(item.get("number")) is not int:
+                    raise GitHubUnavailable("GitHub devolvió un PR propio incompleto.")
+                if item.get("state") == "closed":
+                    continue
+                number = item["number"]
+                updated = item.get("updated_at")
+                cache = run.own_pr_files.get(number)
+                paths = cache[1] if updated and cache and cache[0] == updated else pr_proof_paths(number, stop=run.stop)
+                active[number] = (updated, paths)
+                run.own_pr_files[number] = (updated, paths)
+                pr = OpenProofPR(number, owner)
+                for path in paths:
+                    found.setdefault(path, pr)
+            if search["total_count"] <= (page - 1) * 100 + len(items):
+                break
+            if len(items) < 100:
+                raise GitHubUnavailable("GitHub omitió resultados de tus PR abiertos.")
+        else:
+            raise GitHubUnavailable("GitHub limitó la lista de tus PR abiertos.")
+        run.own_pr_owner = owner
+        run.own_pr_files = active
+        run.own_pr_index = found
+        run.own_pr_checked_until = time.monotonic() + OWN_PR_CACHE_SECONDS
+    path = f"proofs/{problem_id}.lean"
+    pr = run.own_pr_index.get(path)
+    if pr is None:
+        return None
+    detail = gh_json(f"repos/{UPSTREAM}/pulls/{pr.number}", stop=run.stop)
+    if not isinstance(detail, dict) or detail.get("state") not in ("open", "closed"):
+        raise GitHubUnavailable("GitHub no pudo confirmar el estado de tu PR.")
+    if (
+        detail["state"] == "open" and (detail.get("base") or {}).get("ref") == "main"
+        and path in pr_proof_paths(pr.number, stop=run.stop)
+    ):
+        return pr
+    run.own_pr_index.pop(path, None)
+    return None
+
+
+def open_proof_on_head(problem_id, head, *, stop=None):
+    if not head:
+        return None
+    entries = gh_json(
+        f"repos/{UPSTREAM}/pulls", "--method", "GET",
+        "-f", f"head={head}", "-f", "base=main", "-f", "state=open", stop=stop,
+    )
+    if not isinstance(entries, list):
+        raise GitHubUnavailable("GitHub devolvió una lista incompleta de PR de la rama de envío.")
+    for entry in entries:
+        if not isinstance(entry, dict) or type(entry.get("number")) is not int:
+            raise GitHubUnavailable("GitHub devolvió un PR de la rama de envío incompleto.")
+        if entry.get("state") == "closed":
+            continue
+        number = entry["number"]
+        if f"proofs/{problem_id}.lean" in pr_proof_paths(number, stop=stop):
+            return OpenProofPR(number, (entry.get("user") or {}).get("login") or "")
+    return None
 
 
 def github_account(*, create_pr, stop=None):
@@ -703,7 +808,7 @@ def reduction_blob(root, reduction):
     return git(root, "hash-object", "--no-filters", "--", f"reductions/{reduction}.lean").stdout.strip()
 
 
-def publish(root, user, entry, proof, folder):
+def publish(root, user, entry, proof, folder, *, remember_head=None):
     handle = user["login"]
     problem_id = entry["id"]
     path = f"proofs/{problem_id}.lean"
@@ -734,6 +839,9 @@ def publish(root, user, entry, proof, folder):
     ).stdout.strip()
     digest = hashlib.sha256((problem_id + "\n" + base + "\n" + proof).encode()).hexdigest()[:24]
     branch = f"left-to-solve/{digest}"
+    head = f"{handle}:{branch}"
+    if remember_head is not None:
+        remember_head(head)
     fork_url = f"https://github.com/{handle}/open-math-agents.git"
     ref = f"refs/heads/{branch}"
     if git(root, "ls-remote", fork_url, ref).stdout.strip():
@@ -754,7 +862,7 @@ def publish(root, user, entry, proof, folder):
     try:
         result = command([
             "gh", "pr", "create", "--repo", UPSTREAM, "--base", "main",
-            "--head", f"{handle}:{branch}", "--title", problem_id, "--body", body,
+            "--head", head, "--title", problem_id, "--body", body,
         ], root, timeout=90, check=False)
     except CommandTimeout:
         issue = "GitHub agotó el tiempo para crear el PR."
@@ -766,12 +874,9 @@ def publish(root, user, entry, proof, folder):
         issue = short_message(result.stderr or result.stdout)
         transient = bool(GITHUB_TRANSIENT.search(issue))
     # Si GitHub recibió la solicitud antes de devolver el error, recupera el PR por su rama.
-    existing = gh_json(
-        f"repos/{UPSTREAM}/pulls", "--method", "GET",
-        "-f", f"head={handle}:{branch}", "-f", "base=main", "-f", "state=all",
-    )
-    if len(existing) == 1 and existing[0]["title"] == problem_id:
-        return existing[0]["html_url"]
+    existing = open_proof_on_head(problem_id, head)
+    if existing:
+        return existing.url
     message = f"GitHub no confirmó la apertura del PR. La rama está en {handle}:{branch}. {issue}"
     if transient:
         raise GitHubUnavailable(message)
@@ -793,6 +898,10 @@ class Run:
     discovery_stop: threading.Event = field(default_factory=threading.Event, init=False)
     publisher: "Publisher | None" = field(default=None, init=False)
     github_retry_at: float = field(default=0, init=False)
+    own_pr_owner: str = field(default="", init=False)
+    own_pr_checked_until: float = field(default=0, init=False)
+    own_pr_files: dict = field(default_factory=dict, init=False)
+    own_pr_index: dict = field(default_factory=dict, init=False)
     activity: Activity = field(init=False)
 
     def __post_init__(self):
@@ -1001,12 +1110,21 @@ def submit_verified(run, item, entry, proof, folder, signature, lease=None):
                     entry["reason"] = "El objetivo cambió. La prueba se volverá a verificar antes del envío."
                     return
             run.activity.phase(problem_id, "Comprobando PR pendientes en GitHub")
-            if pending(problem_id, stop=run.stop):
-                entry["reason"] = "Hay un PR de prueba pendiente para este objetivo."
+            if not run.user:
+                run.user = github_account(create_pr=True, stop=run.stop)
+            previous_pr = (
+                open_proof_on_head(problem_id, entry.get("pr_head"), stop=run.stop)
+                or pending(problem_id, stop=run.stop)
+                or own_open_proof(run, problem_id)
+            )
+            if previous_pr:
+                if previous_pr.author.casefold() == run.user["login"].casefold():
+                    entry.update(status="enviado", url=previous_pr.url)
+                    entry["reason"] = "Ya tienes un PR abierto para este objetivo."
+                else:
+                    entry["reason"] = f"Hay un PR de prueba pendiente para este objetivo. {previous_pr.url}"
                 return
             if late_reservation:
-                if not run.user:
-                    run.user = github_account(create_pr=True, stop=run.stop)
                 reservation = stack.enter_context(reserve(run, item, wait_for_capacity=False))
                 if reservation is None:
                     entry["reason"] = "Prueba en cola para publicar cuando haya una reserva disponible."
@@ -1023,7 +1141,13 @@ def submit_verified(run, item, entry, proof, folder, signature, lease=None):
             if lease.settled.is_set():
                 entry["reason"] = "Left to Solve dio por cerrado el objetivo antes del envío."
                 return
-            url = publish(run.root, run.user, dict(entry, lease=lease.token), proof, folder)
+            def remember_head(head):
+                entry["pr_head"] = head
+                run.record(entry)
+
+            url = publish(
+                run.root, run.user, dict(entry, lease=lease.token), proof, folder, remember_head=remember_head,
+            )
             if url:
                 lease.reason = "submitted"
                 entry.update(status="enviado", url=url)

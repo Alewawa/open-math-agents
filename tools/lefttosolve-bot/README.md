@@ -101,6 +101,8 @@ El bot prepara los siguientes objetivos en segundo plano. Con la reserva tardía
 
 Con `--reservar-al-verificar --create-pr`, el bot reencola los envíos aplazados por fallos temporales de GitHub o cuando la reserva queda sin confirmar. Hace hasta dos reintentos adicionales en segundo plano. Las pruebas que sigan pendientes quedan en el historial para otra ejecución. Si ya hay un PR abierto para el mismo objetivo, conserva la prueba local.
 
+Antes de reservar para publicar, el bot busca el objetivo en títulos y descripciones de PR abiertos y comprueba el archivo exacto en los cambios. También revisa tus PR abiertos aunque tengan otro título. Si encuentra un PR tuyo, recupera el enlace en el historial. Si GitHub interrumpe una publicación, el bot consulta la rama guardada antes de volver a intentar abrir el PR.
+
 Para revisar y enviar exclusivamente las pruebas verificadas del historial, ejecuta este comando con el checkout libre. El comando lee los ID guardados, vuelve a comprobar las pruebas en Lean y usa la misma cola de envío.
 
 ```bash
