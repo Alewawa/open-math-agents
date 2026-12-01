@@ -2045,12 +2045,14 @@ def focus_map(run, *, stop=None):
     return availability
 
 
-def focus_should_attempt(run, goal):
+def focus_should_attempt(run, goal, *, retry=False):
     previous = run.previous(goal)
+    if retry and previous.get("status") == "intentado":
+        return True
     return previous.get("status") != "verificado" and should_attempt(run, goal)
 
 
-def focus_routes(run, parent, detail=None, *, stop=None):
+def focus_routes(run, parent, detail=None, *, stop=None, step_id=None):
     stop = run.stop if stop is None else stop
     root_id = parent["id"]
     if detail is None and any((run.root / "reductions").glob(f"{root_id}.R*.lean")):
@@ -2079,7 +2081,9 @@ def focus_routes(run, parent, detail=None, *, stop=None):
     if detail is not None:
         for step in reduction_steps(run, parent, detail=detail):
             goal = step["id"]
-            if goal not in solved and not live.get(goal) and focus_should_attempt(run, goal):
+            if step_id is not None and goal != step_id:
+                continue
+            if goal not in solved and not live.get(goal) and focus_should_attempt(run, goal, retry=step_id is not None):
                 steps_by_reduction.setdefault(step["reduction"], []).append(dict(step, specialty=specialty))
     groups = {key: [] for key in steps_by_reduction}
     for step in problem.get("steps") or []:
@@ -2098,7 +2102,7 @@ def focus_routes(run, parent, detail=None, *, stop=None):
         routes.append((rank, reduction, steps, missing))
     routes.sort(key=lambda route: (route[0], route[1]))
     if (
-        problem.get("liveAgents") == 0 and not (problem.get("claim") or problem.get("claimed"))
+        step_id is None and problem.get("liveAgents") == 0 and not (problem.get("claim") or problem.get("claimed"))
         and not live.get(root_id) and focus_should_attempt(run, root_id)
     ):
         routes.append(((True, inf, 0, inf), None, [dict(parent, specialty=specialty)], 1))
@@ -2106,12 +2110,14 @@ def focus_routes(run, parent, detail=None, *, stop=None):
         "id": root_id, "title": problem.get("title") or root_id,
         "difficulty": problem["difficulty"], "specialty": specialty,
     }
+    if step_id is not None:
+        target["selected_step"] = step_id
     return [(rank, target, branch, goals, missing) for rank, branch, goals, missing in routes]
 
 
 def focus_problem_id(problem_id):
     if not isinstance(problem_id, str):
-        raise ValueError("Indica el ID de un problema principal.")
+        raise ValueError("Indica el ID de un problema o de un paso.")
     if "://" in problem_id:
         parsed = urlsplit(problem_id)
         if parsed.scheme not in ("http", "https") or parsed.netloc not in ("lefttosolve.com", "www.lefttosolve.com") or not parsed.path.startswith("/p/"):
@@ -2120,14 +2126,17 @@ def focus_problem_id(problem_id):
     if problem_id.startswith(("OMAReductions.", "OMAStatements.", "OMA.R_")):
         raise ValueError("Pega el enlace de Left to Solve o el ID que aparece en la ficha del problema.")
     if not PROBLEM_ID.fullmatch(problem_id):
-        raise ValueError("Indica el ID de un problema principal.")
-    step = STEP_ID.fullmatch(problem_id)
-    reduction = REDUCTION_FILE.fullmatch(step[1] if step else problem_id)
+        raise ValueError("Indica el ID de un problema o de un paso.")
+    if STEP_ID.fullmatch(problem_id):
+        return problem_id
+    reduction = REDUCTION_FILE.fullmatch(problem_id)
     return reduction[1] if reduction else problem_id
 
 
 def focus_problem(site, problem_id, ceiling, *, stop=None):
     problem_id = focus_problem_id(problem_id)
+    if step := STEP_ID.fullmatch(problem_id):
+        problem_id = REDUCTION_FILE.fullmatch(step[1])[1]
     try:
         status, detail = site.json(f"/api/problems/{quote(problem_id, safe='')}", stop=stop, quick=True)
     except BotError as error:
@@ -2162,6 +2171,17 @@ def focus_summary(problem):
     return {"id": problem["id"], "title": problem.get("title") or problem["id"], "difficulty": problem["difficulty"]}
 
 
+def unavailable_focus_step(run, step_id, reduction):
+    status = run.previous(step_id).get("status")
+    if status in ("verificado", "enviado"):
+        return "Este paso ya tiene una prueba registrada en el historial local."
+    if status == "omitido":
+        return "Este paso ya está marcado como omitido en el historial local."
+    if not (run.root / "reductions" / f"{reduction}.lean").is_file():
+        return f"Falta el archivo de la reducción en el checkout local. reductions/{reduction}.lean"
+    return "Este paso no está disponible en la ficha pública o en el mapa de Left to Solve."
+
+
 def requested_focus_plan(run, active=None):
     while selection := focus_selection(run.folder):
         ticket, problem_id = selection["ticket"], selection.get("id")
@@ -2175,12 +2195,14 @@ def requested_focus_plan(run, active=None):
             return None
         if problem_id == active:
             if clear_focus_selection(run.folder, ticket):
-                run.activity.focus_update(selection_result={"ticket": ticket, "message": "El problema ya está seleccionado."})
+                message = "El paso ya está en curso." if STEP_ID.fullmatch(problem_id) else "El problema ya está en curso."
+                run.activity.focus_update(selection_result={"ticket": ticket, "message": message})
                 return None
             continue
+        step = STEP_ID.fullmatch(problem_id or "")
         try:
             detail = focus_problem(run.site, problem_id or "", run.args.max_difficulty, stop=run.stop)
-            routes = focus_routes(run, detail, detail=detail)
+            routes = focus_routes(run, detail, detail=detail, **({"step_id": problem_id} if step else {}))
         except OSError as error:
             run.focus_selection_retry = (ticket, time.monotonic() + 30)
             message = f"Consulta aplazada. {short_message(error)}"
@@ -2190,10 +2212,16 @@ def requested_focus_plan(run, active=None):
         except ValueError as error:
             routes, message = None, str(error)
         else:
-            message = "Problema elegido desde el panel."
+            message = "Paso elegido como objetivo exacto." if step else "Problema elegido desde el panel."
             if not routes:
                 message = "Problema seleccionado. No hay objetivos nuevos disponibles en el checkout y el sitio."
-                routes = [((True, inf, 0, inf), focus_summary(detail), None, [], None)]
+                target = focus_summary(detail)
+                branch = None
+                if step:
+                    branch = step[1]
+                    target["selected_step"] = problem_id
+                    message = unavailable_focus_step(run, problem_id, branch)
+                routes = [((True, inf, 0, inf), target, branch, [], None)]
         if clear_focus_selection(run.folder, ticket):
             run.activity.focus_update(selection_result={"ticket": ticket, "message": message})
             run.activity.focus_event("Selección", message, goal=problem_id)
@@ -2217,7 +2245,9 @@ def watch_focus(run, work, *, active=None):
     raise RunStopped
 
 
-def completed_focus_route(run, root_id, branch, goals, missing):
+def completed_focus_route(run, root_id, branch, goals, missing, *, selected_step=None):
+    if selected_step is not None:
+        return bool(goals) and run.previous(selected_step).get("status") in ("verificado", "enviado")
     if not goals or len(goals) != missing:
         return False
     if branch and not re.fullmatch(r"\.R[0-9]{1,2}", branch[len(root_id):]):
@@ -2244,7 +2274,7 @@ def run_focus(run):
         try:
             while not run.stop.is_set() and (not run.args.attempts or attempted < run.args.attempts):
                 if choice is None:
-                    choice = requested_focus_plan(run, active=selected_id)
+                    choice = requested_focus_plan(run)
                 if choice is not None:
                     routes, choice = choice, None
                     selected_id = routes[0][1]["id"] if routes else None
@@ -2282,6 +2312,8 @@ def run_focus(run):
                         continue
                 root = routes[0][1]
                 root_id = root["id"]
+                selected_step = root.get("selected_step")
+                active_id = selected_step or root_id
                 visited.add(root_id)
                 tried = set()
                 completed = False
@@ -2292,14 +2324,17 @@ def run_focus(run):
                         goal=None, last_goal=None, timeline=[], members=members,
                         status="Trabajando en la ruta" if goals else "Sin objetivos nuevos",
                     )
-                    if goals:
+                    if goals and selected_step:
+                        run.activity.focus_event("Enfoque", "Equipo asignado al paso elegido.", goal=selected_step)
+                        say(f"{selected_step} · paso elegido")
+                    elif goals:
                         run.activity.focus_event("Enfoque", f"Ruta seleccionada · {branch or root_id}", goal=root_id)
                         say(f"{root_id} · {missing} objetivo(s) por cerrar en la ruta")
                     for item in goals:
                         if item["id"] in tried:
                             continue
                         tried.add(item["id"])
-                        choice = requested_focus_plan(run, active=root_id)
+                        choice = requested_focus_plan(run, active=active_id)
                         if choice is not None:
                             break
                         run.activity.focus_update(goal=item["id"], last_goal=item["id"])
@@ -2309,9 +2344,9 @@ def run_focus(run):
                             work = pool.submit(
                                 tracked_attempt, run, item, profiles[0], stop=attempt_stop, team_profiles=tuple(profiles),
                             )
-                            choice = watch_focus(run, work, active=root_id)
+                            choice = watch_focus(run, work, active=active_id)
                             if choice is not None:
-                                run.activity.focus_update(status="Cambiando de problema")
+                                run.activity.focus_update(status="Cambiando de objetivo")
                                 attempt_stop.set()
                             try:
                                 attempted += work.result()
@@ -2335,17 +2370,21 @@ def run_focus(run):
                             run.activity.focus_event("Resultado", entry.get("reason") or "Intento guardado.", goal=item["id"])
                         if choice is not None or (run.args.attempts and attempted >= run.args.attempts):
                             break
-                    completed = completed_focus_route(run, root_id, branch, goals, missing)
+                    completed = completed_focus_route(run, root_id, branch, goals, missing, selected_step=selected_step)
                     if choice is not None or completed or (run.args.attempts and attempted >= run.args.attempts):
                         break
                 if choice is not None:
-                    status = "Cambiando de problema"
+                    status = "Cambiando de objetivo"
                 elif completed:
-                    status = "Prueba o ruta principal verificada · buscando otro problema"
-                    run.activity.focus_event("Enfoque", status, goal=root_id)
+                    result = "Paso elegido verificado" if selected_step else "Prueba o ruta principal verificada"
+                    status = f"{result} · buscando otro problema"
+                    run.activity.focus_event("Enfoque", status, goal=active_id)
                     selected_id = None
                 elif selected_id:
-                    status = "En pausa · se agotaron los intentos disponibles para este problema"
+                    if selected_step:
+                        status = "En pausa · paso pendiente" if goals else "En pausa · paso no disponible"
+                    else:
+                        status = "En pausa · se agotaron los intentos disponibles" if goals else "En pausa · sin objetivos elegibles"
                 else:
                     status = "Rutas revisadas · buscando otro problema"
                 run.activity.focus_update(goal=None, status=status, mode="manual" if selected_id else "automatic")
@@ -2485,7 +2524,7 @@ def options():
     )
     run.add_argument("--progreso", action="store_true", help="Muestra las fases activas de cada problema.")
     run.add_argument("--enfoque", action="store_true", help="Trabaja un solo problema y una ruta a la vez con un equipo.")
-    run.add_argument("--problema", help="ID del problema principal que se intenta primero con --enfoque.")
+    run.add_argument("--problema", help="ID o enlace del problema o paso que se intenta primero con --enfoque.")
     run.add_argument("--equipo", type=int, choices=range(1, MAX_FOCUS_TEAM + 1), metavar="1–10",
                      help="Agentes del modo enfoque, incluido el formalizador (10 por defecto).")
     run.add_argument(

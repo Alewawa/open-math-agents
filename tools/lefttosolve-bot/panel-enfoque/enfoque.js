@@ -88,7 +88,7 @@ async function focusRequest(path, options = {}) {
 async function chooseProblem(payload) {
   if (selecting) return;
   selecting = true;
-  const buttons = [...document.querySelectorAll(".selector button")];
+  const buttons = [...document.querySelectorAll(".selector button"), get("retry-step")];
   buttons.forEach((button) => { button.disabled = true; });
   get("selector-message").textContent = "Comprobando la selección…";
   try {
@@ -245,6 +245,12 @@ function render(data) {
   get("selection-mode").textContent = focus.mode === "manual" ? "Elegido por ti" : focus.mode === "automatic" ? "Automática" : "—";
   const rootStatus = data.running ? focus.status : (currentRoot ? "Último problema" : null);
   tone(get("root-status"), rootStatus || "En espera", data.running && focus.goal ? "working" : "waiting");
+  const step = root.selected_step;
+  get("selected-step").hidden = !step;
+  const stepLink = get("selected-step-link");
+  stepLink.textContent = step || "";
+  stepLink.href = step ? problemUrl(step) : "/enfoque";
+  get("retry-step").hidden = !step || focus.mode !== "manual" || !data.running || !rootStatus?.startsWith("En pausa");
   get("branch").textContent = focus.branch || (currentRoot ? "Prueba directa del problema" : "La ruta se mostrará al asignar un problema.");
   const passed = goals.filter((id) => ["verificado", "enviado"].includes(statuses.get(id))).length;
   get("route-counter").textContent = passed + " de " + goals.length + " verificadas";
@@ -324,6 +330,7 @@ get("pick-id").addEventListener("click", () => {
 });
 
 get("automatic").addEventListener("click", () => chooseProblem({ automatic: true }));
+get("retry-step").addEventListener("click", () => chooseProblem({ id: get("selected-step-link").textContent }));
 
 get("clear-next").addEventListener("click", () => {
   if (nextProblem) chooseProblem({ ticket: nextProblem.ticket });

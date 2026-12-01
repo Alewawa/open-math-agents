@@ -23,15 +23,15 @@
     </header>
     <section class="card selector" aria-labelledby="selector-title">
       <div class="card-top selection-heading">
-        <h2 id="selector-title">Elegir problema</h2>
+        <h2 id="selector-title">Elegir problema o paso</h2>
         <button class="selector-button secondary" id="automatic" type="button" hidden>Volver a automático</button>
       </div>
       <form id="problem-search">
         <label class="sr-only" for="problem-query">Título, ID o enlace de Left to Solve</label>
-        <input id="problem-query" name="q" type="search" maxlength="240"
+        <input id="problem-query" name="q" type="search" maxlength="512"
                autocomplete="off" placeholder="Busca por título o pega un ID o enlace">
         <button class="selector-button" type="submit">Buscar</button>
-        <button class="selector-button secondary" id="pick-id" type="button">Trabajar en este problema</button>
+        <button class="selector-button secondary" id="pick-id" type="button">Trabajar en este objetivo</button>
       </form>
       <p id="selector-message" class="empty" role="status"></p>
       <ul id="problem-results" class="problem-results"></ul>
@@ -57,6 +57,10 @@
             <div><dt>Selección</dt><dd id="selection-mode">—</dd></div>
           </dl>
           <a id="problem-link" class="action" target="_blank" rel="noopener noreferrer" hidden>Abrir en Left to Solve</a>
+          <div class="selected-step" id="selected-step" hidden>
+            <div><span class="chosen-label">Paso elegido</span> <a id="selected-step-link" target="_blank" rel="noopener noreferrer"></a></div>
+            <button class="selector-button secondary" id="retry-step" type="button" hidden>Reintentar este paso</button>
+          </div>
         </section>
 
         <section class="card route" aria-labelledby="route-title">

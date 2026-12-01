@@ -134,7 +134,9 @@ python3 tools/lefttosolve-bot/lefttosolve_bot.py panel-enfoque --repo ../oma-tra
 
 El panel muestra el objetivo actual, la ruta, los tiempos por agente, las fases de Codex, Lean y GitHub, las sugerencias y los enlaces a los PR.
 
-En **Elegir problema** puedes buscar por título o pegar un ID o enlace de Left to Solve. Cuando confirma la nueva selección, el bot interrumpe el objetivo anterior y conserva los avances guardados. Si ya había enviado una solicitud de creación de PR a GitHub, esa solicitud puede completarse. Cuando se agotan las opciones para un problema elegido y sigue pendiente, el panel permite elegir otro problema o pulsar **Volver a automático**.
+En **Elegir problema o paso** puedes buscar por título o pegar un ID o enlace de Left to Solve. Seleccionar un paso como `oeis-a001570.R1.H1` dirige el equipo a esa hipótesis. Una selección explícita permite reintentar ese paso aunque su historial indique **Intentado**. Los filtros de disponibilidad y de PR se siguen aplicando. Si el paso queda pendiente, puedes pulsar **Reintentar este paso**.
+
+Cuando confirma la nueva selección, el bot interrumpe el objetivo anterior y conserva los avances guardados. Si ya había enviado una solicitud de creación de PR a GitHub, esa solicitud puede completarse. Cuando se agotan las opciones para un problema elegido y sigue pendiente, el panel permite elegir otro objetivo o pulsar **Volver a automático**.
 
 ### Monitor general
 
