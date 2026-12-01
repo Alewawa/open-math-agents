@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Enfoque matemático · Left to Solve</title>
+  <link rel="stylesheet" href="/enfoque.css">
+  <script src="/enfoque.js" defer></script>
+</head>
+<body>
+  <header class="bar">
+    <div class="shell bar-inner">
+      <a class="brand" href="/enfoque"><span class="mark" aria-hidden="true">∴</span> Left to Solve</a>
+      <nav aria-label="Monitores">
+        <a class="nav-item" href="/monitor">Monitor general</a>
+        <span id="connection" class="status" data-tone="waiting" role="status">Conectando</span>
+      </nav>
+    </div>
+  </header>
+  <main class="shell">
+    <header class="page-heading">
+      <div><h1>Enfoque matemático</h1><p id="session">Esperando una sesión en modo enfoque.</p></div>
+    </header>
+    <div class="layout">
+      <div class="main-column">
+        <section class="card objective" aria-labelledby="objective-title">
+          <div class="card-top"><h2 id="objective-title">Problema actual</h2><span id="root-status" class="status" data-tone="waiting">En espera</span></div>
+          <h3 id="root-title">Seleccionando problema</h3>
+          <div class="target-id" id="target-id" hidden>
+            <code id="root-id"></code>
+            <button id="copy" type="button" title="Copiar ID del problema principal">Copiar ID</button>
+            <span id="copy-status" role="status" class="sr-only"></span>
+          </div>
+          <dl class="details">
+            <div><dt>Campo</dt><dd id="field">—</dd></div>
+            <div><dt>Dificultad</dt><dd id="difficulty">—</dd></div>
+            <div><dt>Pendientes al elegir la ruta</dt><dd id="missing">—</dd></div>
+          </dl>
+          <a id="problem-link" class="action" target="_blank" rel="noopener noreferrer" hidden>Abrir en Left to Solve</a>
+        </section>
+
+        <section class="card route" aria-labelledby="route-title">
+          <div class="card-top"><h2 id="route-title">Ruta de reducción</h2><span id="route-counter">0 de 0 verificadas</span></div>
+          <p class="branch" id="branch">La ruta se mostrará al asignar un problema.</p>
+          <progress id="route-progress" max="1" value="0" aria-label="Pruebas verificadas en la ruta"></progress>
+          <ul id="goals" class="goals"></ul>
+        </section>
+      </div>
+      <aside class="card team" aria-labelledby="team-title">
+        <div class="card-top"><h2 id="team-title">Equipo de agentes</h2><span id="member-count">0 activos</span></div>
+        <ul id="members" class="members"></ul>
+      </aside>
+    </div>
+
+    <section class="card activity" aria-labelledby="activity-title">
+      <div class="card-top"><h2 id="activity-title">Bitácora y sugerencias</h2></div>
+      <ol id="events" class="events"></ol>
+    </section>
+  </main>
+</body>
+</html>

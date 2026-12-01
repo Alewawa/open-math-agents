@@ -28,6 +28,9 @@ class Activity:
             "model": args.model, "fast": args.modo_rapido, "high": args.razonamiento_alto,
             "accounts": len(args.codex_profiles), "capacity": len(args.codex_profiles) * args.parallel,
         }
+        if getattr(args, "enfoque", False):
+            self.data["focus"] = {"members": {}, "events": []}
+            self.data["capacity"] = 1
         self.save()
         try:
             yield
@@ -74,6 +77,28 @@ class Activity:
                 item.update(phase=phase, phase_time=time.time())
                 self.save()
 
+    def focus_update(self, **changes):
+        with self.lock:
+            focus = self.data.get("focus")
+            if focus is not None:
+                focus.update(changes)
+                self.save()
+
+    def focus_member(self, name, phase, **details):
+        with self.lock:
+            focus = self.data.get("focus")
+            if focus is not None:
+                focus["members"].setdefault(name, {}).update(phase=phase, **details)
+                self.save()
+
+    def focus_event(self, role, text, *, goal=None):
+        with self.lock:
+            focus = self.data.get("focus")
+            if focus is not None:
+                focus["events"].append({"role": role, "text": text, "goal": goal, "time": time.time()})
+                del focus["events"][:-60]
+                self.save()
+
 
 def read_state(path):
     try:
@@ -110,12 +135,18 @@ def snapshot(folder):
     return activity
 
 
-def handler_for(folder):
+def handler_for(folder, *, focus=False):
     assets = Path(__file__).with_name("panel")
+    focus_assets = Path(__file__).with_name("panel-enfoque")
+    focus_home = ("text/html; charset=utf-8", focus_assets / "index.html")
     routes = {
-        "/": ("text/html; charset=utf-8", assets / "index.html"),
+        "/": focus_home if focus else ("text/html; charset=utf-8", assets / "index.html"),
+        "/monitor": ("text/html; charset=utf-8", assets / "index.html"),
         "/panel.css": ("text/css; charset=utf-8", assets / "panel.css"),
         "/panel.js": ("text/javascript; charset=utf-8", assets / "panel.js"),
+        "/enfoque": focus_home,
+        "/enfoque.css": ("text/css; charset=utf-8", focus_assets / "enfoque.css"),
+        "/enfoque.js": ("text/javascript; charset=utf-8", focus_assets / "enfoque.js"),
     }
 
     class Handler(BaseHTTPRequestHandler):
@@ -158,7 +189,7 @@ def handler_for(folder):
     return Handler
 
 
-def serve_panel(folder, port):
-    with ThreadingHTTPServer(("127.0.0.1", port), handler_for(folder)) as server:
+def serve_panel(folder, port, *, focus=False):
+    with ThreadingHTTPServer(("127.0.0.1", port), handler_for(folder, focus=focus)) as server:
         print(f"Panel local: http://localhost:{port} · Ctrl+C para cerrar.", flush=True)
         server.serve_forever()

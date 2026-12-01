@@ -113,6 +113,29 @@ Las rondas completadas guardan sus notas, candidatos y diagnósticos de Lean en 
 
 ## Progreso y pasos de reducción
 
+### Modo enfoque y equipo de agentes
+
+El modo `--enfoque` trabaja un problema principal a la vez. En cada lote favorece las rutas de reducción con menos hipótesis pendientes y atiende consecutivamente las de la ruta elegida que están disponibles en el checkout. `--problema ID` fija el primer problema principal. Con `--intentos 0` continúa con los siguientes. La reserva se solicita tras la verificación, al usar `--create-pr`.
+
+```bash
+python3 tools/lefttosolve-bot/lefttosolve_bot.py ejecutar \
+  --repo ../oma-trabajo --modelo gpt-6.2-sol --razonamiento-alto \
+  --perfil-codex "$HOME/.codex-lts-1" --perfil-codex "$HOME/.codex-lts-2" \
+  --enfoque --equipo 5 --intentos 0 --max-dificultad 60 --create-pr --progreso
+```
+
+El equipo empieza con un formalizador. Ante un diagnóstico concreto de Lean, hasta cuatro consultores investigan el mismo bloqueo desde el campo, la estrategia matemática, los casos límite y las tácticas de Lean. Cada consulta tiene hasta 90 segundos dentro del presupuesto de la ronda. Si queda otra ronda, el formalizador y los consultores pueden coincidir. En la última ronda, el formalizador recibe las ideas antes de reintentar. Las consultas quedan guardadas por objetivo. `--equipo 1` mantiene el trabajo secuencial con un solo agente.
+
+Desde otra terminal, inicia el panel del equipo y abre [localhost:8766](http://localhost:8766).
+
+```bash
+python3 tools/lefttosolve-bot/lefttosolve_bot.py panel-enfoque --repo ../oma-trabajo
+```
+
+El panel muestra el problema principal, la ruta, los agentes activos, sus sugerencias y los resultados de Lean. También muestra los enlaces a los PR enviados.
+
+### Monitor general
+
 A partir de esta versión, el bot guarda el estado de los problemas en curso automáticamente. Deja `ejecutar` abierto y usa otra terminal de Ubuntu para iniciar el panel desde la carpeta del bot.
 
 ```bash

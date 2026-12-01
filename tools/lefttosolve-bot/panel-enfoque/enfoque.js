@@ -1,0 +1,166 @@
+"use strict";
+
+const get = (id) => document.getElementById(id);
+const dateFormat = new Intl.DateTimeFormat("es-PE", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const memberStates = {
+  "activo": ["Activo", "working"],
+  "listo": ["Listo", "good"],
+  "sin-idea": ["Sin propuesta", "waiting"],
+  "error": ["Aplazado", "warn"],
+};
+const proofStates = {
+  "enviado": ["PR enviado", "good"],
+  "verificado": ["Verificado", "good"],
+  "omitido": ["Omitido", "waiting"],
+  "intentado": ["Intento guardado", "warn"],
+};
+let currentRoot = "";
+let rendered = "";
+
+function element(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function tone(node, text, name) {
+  if (node.textContent !== text) node.textContent = text;
+  node.dataset.tone = name;
+  return node;
+}
+
+function chip(text, name) {
+  return tone(element("span", "status"), text, name);
+}
+
+function link(label, url, className) {
+  const node = element("a", className, label);
+  node.href = url;
+  node.target = "_blank";
+  node.rel = "noopener noreferrer";
+  return node;
+}
+
+function problemUrl(id) {
+  return "https://lefttosolve.com/p/" + encodeURIComponent(id);
+}
+
+function renderMembers(focus, running) {
+  const members = Object.values(focus.members || {});
+  const working = members.filter((member) => running && member.phase === "activo").length;
+  get("member-count").textContent = working + (working === 1 ? " activo" : " activos");
+  get("members").replaceChildren(...(members.length ? members.map((member) => {
+    const phase = running ? member.phase : (member.phase === "activo" ? "en-espera" : member.phase);
+    const [state, color] = memberStates[phase] || ["En espera", "waiting"];
+    const row = element("li", "member");
+    row.dataset.phase = phase;
+    const marker = element("span", "member-marker");
+    marker.setAttribute("aria-hidden", "true");
+    const content = element("div", "member-main");
+    content.append(element("p", "member-name", member.name), element("p", "member-task", member.task));
+    const label = Number.isInteger(member.account) ? state + " · Cta. " + member.account : state;
+    row.append(marker, content, chip(label, color));
+    return row;
+  }) : [element("li", "empty", "El equipo aparecerá cuando el bot elija un problema.")]));
+}
+
+function renderEvents(focus) {
+  const events = (focus.events || []).slice(-24).reverse();
+  get("events").replaceChildren(...(events.length ? events.map((event) => {
+    const row = element("li", "event");
+    const meta = element("div");
+    const time = element("time");
+    if (Number.isFinite(event.time)) {
+      const date = new Date(event.time * 1000);
+      time.dateTime = date.toISOString();
+      time.textContent = dateFormat.format(date);
+    }
+    meta.append(element("span", "event-author", event.role), time);
+    if (typeof event.goal === "string") {
+      meta.append(link(event.goal, problemUrl(event.goal), "event-goal"));
+    }
+    const message = element("p", "event-text", event.text);
+    row.append(meta, message);
+    return row;
+  }) : [element("li", "empty", "Las consultas al equipo y los resultados de Lean aparecerán aquí.")]));
+}
+
+function render(data) {
+  const focus = data.focus || {};
+  const root = focus.root || {};
+  const goals = Array.isArray(focus.goals) ? focus.goals : [];
+  const ids = new Set(goals);
+  const history = (data.history || []).filter((entry) => ids.has(entry.id));
+  const phases = (data.active || []).filter((entry) => ids.has(entry.id));
+  const next = JSON.stringify([focus, data.running, data.status, data.model, history, phases]);
+  if (rendered === next) return;
+  rendered = next;
+  const statuses = new Map(history.map((entry) => [entry.id, entry.status]));
+  const pullRequests = new Map(history.filter((entry) => /^https:\/\/github\.com\/lefttosolve2\/open-math-agents\/pull\/\d+$/.test(entry.url || ""))
+    .map((entry) => [entry.id, entry.url]));
+  const active = new Map(phases.map((entry) => [entry.id, entry]));
+  currentRoot = typeof root.id === "string" ? root.id : "";
+  get("session").textContent = data.focus
+    ? [data.model, data.high ? "Razonamiento alto" : "", data.status].filter(Boolean).join(" · ")
+    : "Inicia el bot con --enfoque para ver el trabajo del equipo.";
+  get("root-title").textContent = root.title || "Esperando un problema";
+  get("root-id").textContent = currentRoot;
+  get("target-id").hidden = !currentRoot;
+  get("problem-link").hidden = !currentRoot;
+  get("problem-link").href = currentRoot ? problemUrl(currentRoot) : "/enfoque";
+  get("field").textContent = root.specialty || "—";
+  get("difficulty").textContent = Number.isInteger(root.difficulty) ? root.difficulty + "/100" : "—";
+  get("missing").textContent = Number.isInteger(focus.missing) ? focus.missing : "—";
+  const rootStatus = data.running ? focus.status : (currentRoot ? "Último problema" : null);
+  tone(get("root-status"), rootStatus || "En espera", data.running && focus.goal ? "working" : "waiting");
+  get("branch").textContent = focus.branch || (currentRoot ? "Prueba directa del problema" : "La ruta se mostrará al asignar un problema.");
+  const passed = goals.filter((id) => ["verificado", "enviado"].includes(statuses.get(id))).length;
+  get("route-counter").textContent = passed + " de " + goals.length + " verificadas";
+  get("route-progress").max = goals.length || 1;
+  get("route-progress").value = passed;
+  get("goals").replaceChildren(...goals.map((id) => {
+    const row = element("li", "goal");
+    const phase = active.get(id);
+    const state = phase ? [phase.phase, "working"] : proofStates[statuses.get(id)] || ["En cola", "waiting"];
+    const badge = chip(...state);
+    const pr = pullRequests.get(id);
+    if (pr && statuses.get(id) === "enviado") {
+      const openPr = link("", pr, "pr-link");
+      openPr.append(badge);
+      row.append(link(id, problemUrl(id), "mono"), openPr);
+    } else {
+      row.append(link(id, problemUrl(id), "mono"), badge);
+    }
+    return row;
+  }));
+  renderMembers(focus, data.running);
+  renderEvents(focus);
+}
+
+async function refresh() {
+  try {
+    const response = await fetch("/api/estado", { cache: "no-store", signal: AbortSignal.timeout(5000) });
+    if (!response.ok) throw new Error("Estado no disponible");
+    render(await response.json());
+    tone(get("connection"), "Conectado", "good");
+  } catch {
+    tone(get("connection"), "Reconectando", "warn");
+  } finally {
+    setTimeout(refresh, 2000);
+  }
+}
+
+get("copy").addEventListener("click", async () => {
+  if (!currentRoot) return;
+  try {
+    await navigator.clipboard.writeText(currentRoot);
+    get("copy-status").textContent = "ID copiado";
+    get("copy").textContent = "Copiado";
+    setTimeout(() => { get("copy").textContent = "Copiar ID"; }, 1500);
+  } catch {
+    get("copy-status").textContent = "Selecciona el ID y cópialo desde el panel.";
+  }
+});
+
+refresh();
