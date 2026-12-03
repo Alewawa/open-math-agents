@@ -175,14 +175,14 @@ Las rondas completadas guardan sus notas, candidatos y diagnósticos de Lean en 
 
 ### Envío directo a Left to Solve
 
-Si falla la creación de PR o la lectura de PR antiguos en GitHub, puedes enviar un lote verificado a la API de Left to Solve. Usa un checkout libre y una clave SSH registrada en la cuenta de GitHub. Si la clave tiene contraseña, puedes cargarla en `ssh-agent` y pasar la ruta del archivo público `.pub` al comando.
+Si falla la creación de PR o la lectura de PR antiguos en GitHub, puedes enviar un lote verificado a la API de Left to Solve. Usa un checkout libre y una clave SSH pública registrada como clave de autenticación en la cuenta de GitHub. El comando comprueba que esa clave corresponda a la clave local antes de preparar el lote. Si la clave tiene contraseña, puedes cargarla en `ssh-agent` y pasar la ruta del archivo público `.pub` al comando.
 
 ```bash
 python3 tools/lefttosolve-bot/lefttosolve_bot.py enviar-al-sitio \
   --repo ../oma-trabajo --cuenta TU_USUARIO --clave-ssh ~/.ssh/id_ed25519
 ```
 
-El comando comprueba el objetivo y las dependencias del commit exacto de `main`. Reutiliza el árbol local si está disponible y consulta GitHub REST por directorio o archivo si hace falta. Puede enviar los archivos comprobados cuando una ruta distinta sigue sin confirmar. Omite archivos con un PR conocido, con una prueba en `main` o incluidos en un lote ya preparado. Los PR recientes se consultan en el índice de Left to Solve, que se actualiza periódicamente. El envío directo firma los archivos localmente y los manda solo cuando la API anuncia el modo `live`. Cada archivo recibido queda registrado en el historial con su enlace. Los archivos aplazados se conservan en cola. [API de envíos de Left to Solve](https://lefttosolve.com/api/submit)
+El comando comprueba el objetivo y las dependencias del commit exacto de `main`. Reutiliza el árbol local si está disponible y consulta GitHub REST por directorio o archivo si hace falta. Puede enviar los archivos comprobados cuando una ruta distinta sigue sin confirmar. Omite archivos con un PR conocido, con una prueba en `main` o incluidos en un lote ya preparado. Los PR recientes se consultan en el índice de Left to Solve, que se actualiza periódicamente. El envío directo firma los archivos localmente y los manda solo cuando la API anuncia el modo `live`. Si el envío falla temporalmente, espera un minuto y reintenta una vez con los mismos archivos. El sitio reconoce el contenido que ya recibió para la misma cuenta. Cada archivo recibido queda registrado en el historial con su enlace. Los archivos aplazados se conservan en cola. [API de envíos de Left to Solve](https://lefttosolve.com/api/submit)
 
 ## Progreso y pasos de reducción
 

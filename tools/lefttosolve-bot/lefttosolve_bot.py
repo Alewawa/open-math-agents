@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Selecciona problemas de Left to Solve y verifica pruebas de Lean 4."""
 import argparse
+import base64
+import binascii
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from contextlib import ExitStack, contextmanager, suppress
@@ -217,7 +219,9 @@ class GitHubProofUnconfirmed(GitHubUnavailable):
 
 
 class SiteUnavailable(BotError):
-    pass
+    def __init__(self, message, *, status=0):
+        super().__init__(message)
+        self.status = status
 
 
 class RunStopped(Exception):
@@ -359,9 +363,17 @@ class Site:
                     reason = f"HTTP {status}"
                 else:
                     reason = "respuesta HTTP incompleta"
-            detail = f"Left to Solve en {path} · {reason}"
+            label = path
+            if path == "/api/submit":
+                label = f"{method} {path}"
+                if status >= 500:
+                    with suppress(ValueError):
+                        failure = json.loads(body)
+                        if isinstance(failure, dict) and isinstance(failure.get("error"), str):
+                            reason += f" · {short_message(failure['error'])}"
+            detail = f"Left to Solve en {label} · {reason}"
             if delay is None:
-                raise SiteUnavailable(detail)
+                raise SiteUnavailable(detail, status=status)
             delay = max(delay, 60) if status == 429 else delay
             say(f"{detail}. Reintento en {delay} s.")
             if stop is None:
@@ -2608,7 +2620,34 @@ def site_batch_files(run, jobs, own_submissions):
     return files
 
 
-def submit_site_batch(run, files, key):
+def verify_site_ssh_key(run, key):
+    owner = run.user["login"]
+    try:
+        keys = gh_json(f"users/{owner}/keys?per_page=100", quick=True, stop=run.stop)
+    except GitHubUnavailable as error:
+        say(f"GitHub · no se pudo consultar la clave pública. Left to Solve comprobará la firma. {short_message(error)}")
+        return
+    if not isinstance(keys, list):
+        raise BotError(f"GitHub no confirmó las claves SSH de {owner}.")
+    if not keys:
+        raise BotError(f"{owner} no tiene una clave SSH pública de autenticación en GitHub. Registra el archivo .pub de esta clave en esa cuenta.")
+    local = command(["ssh-keygen", "-l", "-E", "sha256", "-f", str(key)], stop=run.stop).stdout.split()
+    if len(local) < 2 or not local[1].startswith("SHA256:"):
+        raise BotError("No se pudo identificar la clave SSH local.")
+    for row in keys:
+        public_key = row.get("key") if isinstance(row, dict) else None
+        fields = public_key.split() if isinstance(public_key, str) else ()
+        if len(fields) >= 2:
+            with suppress(binascii.Error, ValueError):
+                raw = base64.b64decode(fields[1], validate=True)
+                fingerprint = base64.b64encode(hashlib.sha256(raw).digest()).decode().rstrip("=")
+                if f"SHA256:{fingerprint}" == local[1]:
+                    return
+    if len(keys) < 100:
+        raise BotError(f"La clave SSH local no coincide con las claves de autenticación de {owner} en GitHub.")
+
+
+def signed_site_payload(run, files, key):
     owner = run.user["login"]
     model = next(iter(files.values()))[0].get("model") or "unknown"
     model = re.sub(r"[^\x20-\x7e]", "", model)[:100] or "unknown"
@@ -2629,9 +2668,24 @@ def submit_site_batch(run, files, key):
         path.write_text(manifest, encoding="utf-8")
         command(["ssh-keygen", "-Y", "sign", "-f", str(key), "-n", "lefttosolve-submit", str(path)], stop=run.stop)
         signature = path.with_suffix(".sig").read_text(encoding="ascii")
-    payload = json.dumps({"manifest": manifest, "signature": signature, "files": sources}, ensure_ascii=False)
+    return json.dumps({"manifest": manifest, "signature": signature, "files": sources}, ensure_ascii=False)
+
+
+def submit_site_batch(run, files, key):
     say(f"Left to Solve · enviando {len(files)} archivo(s) por la API directa.")
-    status, reply = run.site.json("/api/submit", "POST", data=payload, content_type="application/json", timeout=120, stop=run.stop)
+    for attempt in range(2):
+        payload = signed_site_payload(run, files, key)
+        try:
+            status, reply = run.site.json("/api/submit", "POST", data=payload, content_type="application/json", timeout=120, stop=run.stop)
+        except SiteUnavailable as error:
+            if attempt or error.status not in (0, 502, 503, 504):
+                raise BotError(f"{error}. El servidor no confirmó el lote. Los archivos siguen en cola.") from error
+            # El sitio reconoce los mismos bytes de la misma cuenta al reintentar con una firma nueva.
+            say(f"{error}. Reintento en 60 s con los mismos archivos.")
+            if run.stop.wait(60):
+                raise RunStopped from error
+        else:
+            break
     if status != 200 or reply.get("ok") is not True or reply.get("mode") != "live":
         raise BotError(f"Left to Solve no confirmó un envío activo (HTTP {status}). {short_message(str(reply.get('error') or reply.get('mode') or ''))}")
     submission = reply.get("submission")
@@ -2694,6 +2748,7 @@ def send_saved_to_site(run):
         key = run.args.clave_ssh.expanduser().resolve()
         if not key.is_file():
             raise BotError(f"No existe la clave SSH {key}. Usa --clave-ssh con una clave registrada en tu cuenta de GitHub.")
+        verify_site_ssh_key(run, key)
         status, info = run.site.json("/api/submit", stop=run.stop)
         if status != 200 or info.get("enabled") is not True or info.get("mode") != "live":
             raise SiteUnavailable("Left to Solve no tiene habilitado el envío directo en modo activo.")
