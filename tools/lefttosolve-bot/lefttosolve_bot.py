@@ -5,6 +5,7 @@ from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import heapq
@@ -14,6 +15,7 @@ from itertools import chain, count, islice
 from math import inf
 from pathlib import Path
 import re
+import secrets
 import signal
 import subprocess
 import sys
@@ -322,13 +324,14 @@ class Site:
     def __init__(self):
         self.spacing = RequestSpacing(3)
 
-    def request(self, path, method="GET", *, stop=None, quick=False, data=None, **params):
+    def request(self, path, method="GET", *, stop=None, quick=False, data=None,
+                content_type="text/plain; charset=utf-8", timeout=None, **params):
         url = SITE + path + ("?" + urlencode(params) if params else "")
         # El GET del desk crea una reserva. Repetirlo a ciegas puede dejar otra reserva activa.
         read_only = method == "GET" and not path.startswith("/api/desk/")
         delays = SITE_RETRY_DELAYS if read_only and not quick else ()
-        request_timeout = 8 if quick else 30
-        upload = [] if data is None else ["--header", "Content-Type: text/plain; charset=utf-8", "--data-binary", "@-"]
+        request_timeout = timeout if timeout is not None else (8 if quick else 30)
+        upload = [] if data is None else ["--header", f"Content-Type: {content_type}", "--data-binary", "@-"]
         for delay in (*delays, None):
             self.spacing.wait(stop)
             status = 0
@@ -2464,6 +2467,186 @@ def prepare_live_batch(args, site, root, folder):
             say("Los archivos guardados siguen pendientes de las comprobaciones de publicación.")
 
 
+def site_main_blobs(paths, *, stop):
+    ref = gh_json(f"repos/{UPSTREAM}/git/ref/heads/main", quick=True, stop=stop)
+    object_ref = ref.get("object") if isinstance(ref, dict) else None
+    revision = object_ref.get("sha") if isinstance(object_ref, dict) else None
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise GitHubUnavailable("GitHub no confirmó el commit de main.")
+    owner, repo = UPSTREAM.split("/")
+    aliases = {f"p{index}": path for index, path in enumerate(sorted(paths))}
+    fields = " ".join(
+        f"{alias}:object(expression:{json.dumps(f'{revision}:{path}')}) {{ oid }}"
+        for alias, path in aliases.items()
+    )
+    query = f"query {{ repository(owner:{json.dumps(owner)},name:{json.dumps(repo)}) {{ {fields} }} }}"
+    reply = gh_json("graphql", "-f", f"query={query}", quick=True, timeout=18, stop=stop)
+    data = reply.get("data") if isinstance(reply, dict) and not reply.get("errors") else None
+    blobs = data.get("repository") if isinstance(data, dict) else None
+    if not isinstance(blobs, dict) or not aliases.keys() <= blobs.keys():
+        raise GitHubUnavailable("GitHub no confirmó las rutas de main.")
+    result = {}
+    for alias, path in aliases.items():
+        value = blobs[alias]
+        if value is not None:
+            oid = value.get("oid") if isinstance(value, dict) else None
+            if not isinstance(oid, str) or not re.fullmatch(r"[0-9a-f]{40}", oid):
+                raise GitHubUnavailable(f"GitHub no confirmó la versión de {path} en main.")
+            result[path] = oid
+    return result
+
+
+def site_batch_files(run, jobs, own_submissions):
+    checks = {}
+    for item, entry, signature, digest in jobs:
+        problem_id = item["id"]
+        proof = f"proofs/{problem_id}.lean"
+        path = entry.get("artifact") or proof
+        if entry.get("pending_pr") or problem_id in own_submissions or Path(path).stem in own_submissions:
+            say(f"{problem_id} · ya tiene un envío pendiente registrado.")
+            continue
+        parent = f"reductions/{item['reduction']}.lean" if item["kind"] == "step" else f"statements/{problem_id}.lean"
+        checks[path] = (item, entry, signature, digest, proof, parent)
+    if not checks:
+        return {}
+    targets = set(checks) | {row[4] for row in checks.values()}
+    status, pending_index = run.site.json(
+        "/api/pending", view="earliest", by=run.user["login"], paths=",".join(sorted(targets)), stop=run.stop,
+    )
+    if status != 200 or not isinstance(pending_index.get("earliest"), dict):
+        raise SiteUnavailable("Left to Solve no confirmó su índice de PR pendientes.")
+    pending = pending_index["earliest"]
+    main = site_main_blobs(targets | {row[5] for row in checks.values()}, stop=run.stop)
+    files = {}
+    for path, (item, entry, signature, digest, proof, parent) in checks.items():
+        problem_id = item["id"]
+        if path in pending or proof in pending or path in main or proof in main:
+            say(f"{problem_id} · ya aparece un PR pendiente o un archivo en main.")
+            continue
+        local_parent = run.root / parent
+        local_oid = git(run.root, "hash-object", "--no-filters", "--", parent, stop=run.stop).stdout.strip() if local_parent.is_file() else None
+        if main.get(parent) != local_oid or (item["kind"] == "step" and main.get(parent) != entry.get("reduction_blob")):
+            say(f"{problem_id} · la dependencia todavía no coincide con main.")
+            continue
+        try:
+            current = public_assignment(run, item, retry_unavailable=True, quick=True)
+            source = (run.folder / "verified" / f"{problem_id}.lean").read_bytes().decode("utf-8")
+        except (BotError, OSError, UnicodeError) as error:
+            say(f"{problem_id} · sigue en cola. {short_message(error)}")
+            continue
+        if current is None or publication_signature(run, item, current) != signature or hashlib.sha256(source.encode()).hexdigest() != digest:
+            say(f"{problem_id} · el objetivo o el archivo no coincide con lo verificado.")
+            continue
+        files[path] = (entry, source, digest)
+    return files
+
+
+def submit_site_batch(run, files, key):
+    owner = run.user["login"]
+    model = next(iter(files.values()))[0].get("model") or "unknown"
+    model = re.sub(r"[^\x20-\x7e]", "", model)[:100] or "unknown"
+    lines = [
+        "lefttosolve submission v1", f"handle {owner}", "agent codex", f"model {model}",
+        f"time {datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}", f"nonce {secrets.token_hex(16)}",
+        f"consent I publish these files under the Apache License 2.0, as when opening a pull request to {UPSTREAM} (consent v1)",
+    ]
+    sources = {}
+    for path, (_, source, digest) in sorted(files.items()):
+        raw = source.encode()
+        blob = hashlib.sha1(f"blob {len(raw)}\0".encode() + raw).hexdigest()
+        sources[path] = source
+        lines.append(f"file {path} {blob} {digest}")
+    manifest = "\n".join(lines) + "\n"
+    with tempfile.TemporaryDirectory(prefix="lefttosolve-envio-") as directory:
+        path = Path(directory) / "manifest"
+        path.write_text(manifest, encoding="utf-8")
+        command(["ssh-keygen", "-Y", "sign", "-f", str(key), "-n", "lefttosolve-submit", str(path)], stop=run.stop)
+        signature = path.with_suffix(".sig").read_text(encoding="ascii")
+    payload = json.dumps({"manifest": manifest, "signature": signature, "files": sources}, ensure_ascii=False)
+    say(f"Left to Solve · enviando {len(files)} archivo(s) por la API directa.")
+    status, reply = run.site.json("/api/submit", "POST", data=payload, content_type="application/json", timeout=120, stop=run.stop)
+    if status != 200 or reply.get("ok") is not True or reply.get("mode") != "live":
+        raise BotError(f"Left to Solve no confirmó un envío activo (HTTP {status}). {short_message(str(reply.get('error') or reply.get('mode') or ''))}")
+    submission = reply.get("submission")
+    if not isinstance(submission, str) or not re.fullmatch(r"[0-9a-f]{24}", submission):
+        raise BotError("Left to Solve no confirmó el identificador de la entrega.")
+    receipts, rejected = reply.get("receipts"), reply.get("rejected")
+    if not isinstance(receipts, list) or not isinstance(rejected, list):
+        raise BotError("Left to Solve devolvió recibos incompletos. La cola sigue guardada.")
+    url = f"{SITE}/api/submissions/{submission}"
+    changes = {}
+    for receipt in receipts:
+        if not isinstance(receipt, dict):
+            continue
+        name, seq = receipt.get("path"), receipt.get("seq")
+        if isinstance(name, str) and name in files and type(seq) is int and seq > 0:
+            changes[name] = ("enviado", f"{SITE}/r/{seq}", "Recibido por Left to Solve. Pendiente del veredicto.")
+    for rejection in rejected:
+        if not isinstance(rejection, dict):
+            continue
+        name, reason = rejection.get("path"), rejection.get("reason")
+        if not isinstance(name, str) or name not in files or name in changes:
+            continue
+        seq = rejection.get("receipt")
+        receipt_url = f"{SITE}/r/{seq}" if type(seq) is int and seq > 0 else url
+        if reason == "already_received":
+            changes[name] = ("enviado", receipt_url, "Left to Solve ya había recibido este archivo.")
+        elif reason == "identical_to_an_earlier_receipt":
+            changes[name] = ("omitido", receipt_url, "El mismo archivo de otro autor ya está en main.")
+        else:
+            say(f"{name} · sigue en cola. {short_message(str(reason))}")
+    entries = []
+    for name, (outcome, receipt_url, reason) in changes.items():
+        entry = files[name][0].copy()
+        for field_name in ("dispatch", "pending_pr", "pr_head"):
+            entry.pop(field_name, None)
+        entry.update(status=outcome, url=receipt_url, reason=reason, channel="site")
+        entries.append(entry)
+    if entries:
+        run.record_many(entries)
+    sent = sum(entry["status"] == "enviado" for entry in entries)
+    say(f"Left to Solve · {sent} recibido(s), {len(entries) - sent} ya en main, {len(files) - len(entries)} en cola · {url}")
+
+
+def send_saved_to_site(run):
+    review = run.folder / "revision-lote"
+    review.mkdir(exist_ok=True)
+    with (review / "lock").open("a", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise BotError("Ya hay otro envío en curso para este checkout.") from error
+        blocked = set(read_batch_journal(run.folder / "pending-batch.json").get("files", {}))
+        blocked.update(read_batch_journal(review / "pending-batch.json").get("files", {}))
+        sent = read_batch_journal(review / "state.json")
+        pending = [job for job in verified_batch_jobs(run)
+                   if job[0]["id"] not in blocked and sent.get(job[0]["id"], {}).get("sent_digest") != job[3]]
+        if not pending:
+            say("No hay archivos verificados pendientes fuera de un lote de GitHub ya preparado.")
+            return
+        key = run.args.clave_ssh.expanduser().resolve()
+        if not key.is_file():
+            raise BotError(f"No existe la clave SSH {key}. Usa --clave-ssh con una clave registrada en tu cuenta de GitHub.")
+        status, info = run.site.json("/api/submit", stop=run.stop)
+        if status != 200 or info.get("enabled") is not True or info.get("mode") != "live":
+            raise SiteUnavailable("Left to Solve no tiene habilitado el envío directo en modo activo.")
+        status, index = run.site.json("/api/pending", handle=run.user["login"], stop=run.stop)
+        if status != 200 or not isinstance(index.get("submissions"), list):
+            raise SiteUnavailable("Left to Solve no confirmó tu historial reciente de PR.")
+        own = {item["id"] for item in index["submissions"] if isinstance(item, dict)
+               and isinstance(item.get("id"), str) and item.get("state") in ("sent", "verdict", "accepted")}
+        while pending:
+            model = pending[0][1].get("model")
+            jobs = list(islice((job for job in pending if job[1].get("model") == model), BATCH_SIZE))
+            selected = {job[0]["id"] for job in jobs}
+            pending = [job for job in pending if job[0]["id"] not in selected]
+            files = site_batch_files(run, jobs, own)
+            if files:
+                submit_site_batch(run, files, key)
+                return
+        say("Los archivos restantes siguen en cola. Revisa las comprobaciones indicadas arriba.")
+
+
 class Publisher:
     def __init__(self, run):
         self.run = run
@@ -3898,6 +4081,10 @@ def options():
     listing.add_argument("--cantidad", type=int, default=10)
     run = sub.add_parser("ejecutar", help="Intenta, verifica y publica pruebas de Lean.")
     send = sub.add_parser("enviar-pendientes", help="Revisa y publica únicamente pruebas verificadas del historial.")
+    direct = sub.add_parser("enviar-al-sitio", help="Envía un lote verificado por la API de Left to Solve.")
+    direct.add_argument("--cuenta", required=True, help="Usuario de GitHub registrado en Left to Solve.")
+    direct.add_argument("--clave-ssh", type=Path, default=Path("~/.ssh/id_ed25519"),
+                        help="Ruta de una clave SSH registrada en esa cuenta.")
     review = sub.add_parser("ver-lote", help="Muestra el enlace de GitHub si la rama del lote ya está subida.")
     prepare = sub.add_parser("preparar-lote", help="Agrupa archivos verificados para revisión o envío manual.")
     prepare.add_argument("--enviar", action="store_true", help="Abre el PR del lote en GitHub.")
@@ -3975,14 +4162,18 @@ def options():
         "--perfil-codex", dest="codex_profiles", type=Path, action="append", metavar="RUTA",
         help="Carpeta de una sesión de Codex. Puedes indicar hasta dos perfiles.",
     )
-    for action in (run, send, review, prepare, panel, focus_panel, sub.add_parser("estado", help="Consulta el historial y el estado de los PR.")):
+    for action in (run, send, direct, review, prepare, panel, focus_panel, sub.add_parser("estado", help="Consulta el historial y el estado de los PR.")):
         action.add_argument("--repo", type=Path, default=Path.cwd(), help="Checkout de Open Math Agents con Lean preparado.")
     for action in (listing, run, send):
         action.add_argument("--max-dificultad", dest="max_difficulty", type=int, default=60,
                             choices=range(1, CEILING + 1), metavar=f"1–{CEILING}")
     prepare.add_argument("--max-dificultad", dest="max_difficulty", type=int, default=CEILING,
                          choices=range(1, CEILING + 1), metavar=f"1–{CEILING}")
+    direct.add_argument("--max-dificultad", dest="max_difficulty", type=int, default=CEILING,
+                        choices=range(1, CEILING + 1), metavar=f"1–{CEILING}")
     args = parser.parse_args()
+    if args.action == "enviar-al-sitio" and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}", args.cuenta):
+        parser.error("Indica un usuario válido de GitHub con --cuenta.")
     if args.action == "preparar-lote":
         args.pr_manual = not args.enviar
     if args.action == "listar" and args.cantidad < 1:
@@ -4073,13 +4264,16 @@ def main():
         say("Todavía no hay historial en ese checkout.")
         return
     with (folder / "lock").open("a", encoding="utf-8") as lock:
-        if args.action in ("ejecutar", "enviar-pendientes"):
+        if args.action in ("ejecutar", "enviar-pendientes", "enviar-al-sitio"):
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
                 raise BotError("Ya hay una ejecución del bot en este checkout.") from error
         state_file = folder / "state.json"
         journal = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
+        if args.action == "enviar-al-sitio":
+            send_saved_to_site(Run(args, site, root, {"login": args.cuenta}, folder, journal))
+            return
         if args.action == "estado":
             for entry in journal.values():
                 line = f"{entry['id']} · {entry['status']}"
@@ -4087,7 +4281,9 @@ def main():
                     if entry.get(key):
                         value = entry[key] if key == "source" else short_message(entry[key])
                         line += f" · {value}"
-                if entry.get("url"):
+                if entry.get("url") and entry.get("channel") == "site":
+                    line += f" · {entry['url']}"
+                elif entry.get("url"):
                     view = command(["gh", "pr", "view", entry["url"], "--json", "state", "--jq", ".state"])
                     line += f" · {view.stdout.strip()} · {entry['url']}"
                 say(line)

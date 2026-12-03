@@ -173,6 +173,17 @@ python3 tools/lefttosolve-bot/lefttosolve_bot.py enviar-pendientes --repo ../oma
 
 Las rondas completadas guardan sus notas, candidatos y diagnósticos de Lean en `../oma-trabajo/.oma/lefttosolve-bot/avances/<id>/`. Si una sesión se interrumpe con un candidato guardado pendiente de revisión, la siguiente sesión lo comprueba en Lean. Las rondas posteriores reciben un resumen de las vías ya probadas. Usa `--reintentar-con-avances` para volver a incluir objetivos que se cerraron sin una prueba, además de los borradores que ya se reanudan por defecto.
 
+### Envío directo a Left to Solve
+
+Si falla la creación de PR o la lectura de PR antiguos en GitHub, puedes enviar un lote verificado a la API de Left to Solve. Usa un checkout libre y una clave SSH registrada en la cuenta de GitHub. Si la clave tiene contraseña, puedes cargarla en `ssh-agent` y pasar la ruta del archivo público `.pub` al comando.
+
+```bash
+python3 tools/lefttosolve-bot/lefttosolve_bot.py enviar-al-sitio \
+  --repo ../oma-trabajo --cuenta TU_USUARIO --clave-ssh ~/.ssh/id_ed25519
+```
+
+El comando comprueba el objetivo y las dependencias de `main` con lecturas de API. Omite archivos con un PR conocido, con una prueba en `main` o incluidos en un lote ya preparado. Los PR recientes se consultan en el índice de Left to Solve, que se actualiza periódicamente. El envío directo firma los archivos localmente y los manda solo cuando la API anuncia el modo `live`. Cada archivo recibido queda registrado en el historial con su enlace. Los archivos aplazados se conservan en cola. [API de envíos de Left to Solve](https://lefttosolve.com/api/submit)
+
 ## Progreso y pasos de reducción
 
 ### Modo enfoque y equipo de agentes
