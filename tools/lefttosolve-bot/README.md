@@ -113,7 +113,7 @@ Con `--cola-envios`, Codex y Lean trabajan localmente. Los archivos verificados 
 
 Cada lote comprueba los objetivos, las dependencias en `main` y los PR abiertos antes del envío. Un objetivo que depende de una reducción aún pendiente en `main` espera en cola. La publicación por lotes admite archivos verificados sin reserva individual. El monitor general permite filtrar **En cola de envío** y muestra el mismo enlace para los archivos enviados juntos. Los avances de los intentos se guardan localmente.
 
-Si GitHub no puede generar el diff de un PR a tiempo, el publicador compara sus archivos mediante Git en un repositorio temporal. Si tampoco puede confirmar la comparación, conserva el lote para el siguiente intento.
+Si GitHub no puede listar los archivos de un PR, el publicador usa Git. Para los PR individuales que abrió el bot, comprueba el archivo contra la base registrada en GitHub con el commit que ya esté en el checkout. Si hace falta descargarlo, usa la rama del fork en un repositorio temporal. Si tampoco puede confirmar la comparación, conserva el lote para el siguiente intento.
 
 Para pasar una ejecución anterior al publicador por lotes, espera a que terminen las verificaciones en curso si quieres conservar esos resultados, detén el proceso con Ctrl+C y vuelve a ejecutar el comando con la versión actualizada y el mismo `--repo`. El publicador recupera las pruebas que ya habían quedado en cola.
 

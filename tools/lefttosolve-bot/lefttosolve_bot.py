@@ -56,8 +56,10 @@ GITHUB_TRANSIENT = re.compile(
     re.IGNORECASE,
 )
 GITHUB_DIFF_UNAVAILABLE = re.compile(
-    r"\bdiff is (?:taking too long to generate|temporarily unavailable)\b", re.IGNORECASE,
+    r"\b(?:diff is (?:taking too long to generate|temporarily unavailable)|too many files changed)\b",
+    re.IGNORECASE,
 )
+GITHUB_FILE_LIST_ERRORS = re.compile(r"\bHTTP(?:/[\d.]+)? (?:500|502|503|504)\b", re.IGNORECASE)
 GITHUB_PROOF_DIFF = re.compile(
     r"^diff --git [^\n]+ b/((?:proofs|reductions)/[A-Za-z0-9_.'-]+\.lean)\n"
     r"(?:(?!diff --git |@@|--- )[^\n]*\n){0,8}"
@@ -491,7 +493,9 @@ def gh_json(endpoint, *args, cwd=None, stop=None, quick=False):
         else:
             if response.returncode:
                 issue = short_message(response.stderr or response.stdout) or f"código de salida {response.returncode}"
-                if GITHUB_DIFF_UNAVAILABLE.search(issue):
+                if GITHUB_DIFF_UNAVAILABLE.search(issue) or (
+                    "/files?" in endpoint and GITHUB_FILE_LIST_ERRORS.search(issue)
+                ):
                     raise GitHubDiffUnavailable(f"GitHub no generó el diff de {endpoint}. {issue}")
                 if not GITHUB_TRANSIENT.search(issue):
                     raise BotError(f"gh api falló en {endpoint}. {issue}")
@@ -525,7 +529,7 @@ class OpenProofPR:
         return f"https://github.com/{UPSTREAM}/pull/{self.number}"
 
 
-def pr_proof_paths(number, *, stop=None, quick=False):
+def pr_proof_paths(number, *, stop=None, quick=False, worktree=None):
     paths = set()
     # GitHub limita este endpoint a 3000 archivos. Una lista truncada no demuestra ausencia.
     for page in range(1, 2 if quick else 31):
@@ -536,7 +540,7 @@ def pr_proof_paths(number, *, stop=None, quick=False):
         except GitHubDiffUnavailable:
             if quick:
                 raise
-            return pr_paths_from_git(number, stop=stop)
+            return pr_paths_from_git(number, stop=stop, worktree=worktree)
         if not isinstance(files, list) or any(
             not isinstance(file, dict) or not isinstance(file.get("filename"), str) or not isinstance(file.get("status"), str)
             for file in files
@@ -549,7 +553,7 @@ def pr_proof_paths(number, *, stop=None, quick=False):
     raise GitHubUnavailable("GitHub limitó la lista de archivos de un PR.")
 
 
-def pr_paths_from_git(number, *, stop=None):
+def pr_paths_from_git(number, *, stop=None, worktree=None):
     say(f"GitHub · diff del PR #{number} no disponible. Comprobando sus rutas con Git.")
     try:
         with tempfile.TemporaryDirectory(prefix="lts-pr-") as directory:
@@ -557,6 +561,8 @@ def pr_paths_from_git(number, *, stop=None):
             base, head = "refs/heads/base", "refs/heads/pr"
             pr_ref = f"+refs/pull/{number}/head:{head}"
             git(repo, "init", "--bare", "--quiet", stop=stop)
+            if paths := bot_pr_paths(repo, number, stop=stop, worktree=worktree):
+                return paths
             git(repo, "remote", "add", "origin", UPSTREAM_GIT, stop=stop)
             if single := single_commit_pr_head(number, stop=stop):
                 git(
@@ -590,6 +596,55 @@ def pr_paths_from_git(number, *, stop=None):
     raise GitHubUnavailable(f"Git no pudo confirmar el ancestro común del PR #{number} y main.")
 
 
+def bot_pr_paths(repo, number, *, stop, worktree):
+    try:
+        pr = github_pr_metadata(
+            number, "baseRefName baseRefOid headRefName headRefOid headRepository { nameWithOwner }", stop=stop,
+        )
+        branch, revision, base = (pr.get(key) for key in ("headRefName", "headRefOid", "baseRefOid"))
+        fork = pr.get("headRepository")
+        fork = fork.get("nameWithOwner") if isinstance(fork, dict) else None
+        if (
+            pr.get("baseRefName") != "main"
+            or not isinstance(branch, str) or not re.fullmatch(r"left-to-solve/[0-9a-f]{24}", branch)
+            or not all(isinstance(oid, str) and re.fullmatch(r"[0-9a-f]{40}", oid) for oid in (revision, base))
+            or not isinstance(fork, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,39}/open-math-agents", fork, re.I)
+        ):
+            return None
+        if worktree is not None:
+            with suppress(BotError, UnicodeError):
+                local = git(worktree, "cat-file", "-e", f"{revision}^{{commit}}", check=False, stop=stop)
+                if local.returncode == 0 and (paths := individual_pr_file(worktree, revision, base, stop=stop)):
+                    return paths
+        git(repo, "remote", "add", "fork", f"https://github.com/{fork}.git", stop=stop)
+        head = "refs/heads/bot-pr"
+        git(
+            repo, "fetch", "--quiet", "--no-tags", "--filter=blob:none", "--depth=2",
+            "fork", f"refs/heads/{branch}:{head}", timeout=45, stop=stop,
+        )
+        if git(repo, "rev-parse", head, stop=stop).stdout.strip() != revision:
+            return None
+        return individual_pr_file(repo, revision, base, stop=stop)
+    except (BotError, UnicodeError):
+        return None
+
+
+def individual_pr_file(repo, revision, base, *, stop):
+    # El publicador individual crea una sola adición sobre la base registrada al abrir el PR.
+    parents = git(repo, "rev-list", "--parents", "-n", "1", revision, stop=stop).stdout.split()
+    if parents != [revision, base]:
+        return None
+    changed = git(
+        repo, "diff", "--name-status", "--no-renames", "--no-ext-diff", "-z", base, revision, "--", stop=stop,
+    ).stdout.rstrip("\0").split("\0")
+    if len(changed) == 2 and changed[0] == "A":
+        path = changed[1]
+        directory, _, name = path.partition("/")
+        if directory in ("proofs", "reductions") and name.endswith(".lean") and PROBLEM_ID.fullmatch(name[:-5]):
+            return {path}
+    return None
+
+
 def single_commit_pr_head(number, *, stop):
     try:
         pr = gh_json(f"repos/{UPSTREAM}/pulls/{number}", stop=stop, quick=True)
@@ -613,22 +668,29 @@ def pr_changed_paths(repo, ancestor, head, *, stop):
     return {path for path in changed.split("\0") if path}
 
 
+def github_pr_metadata(number, fields, *, stop):
+    owner, name = UPSTREAM.split("/")
+    query = (
+        "query($owner:String!, $name:String!, $number:Int!) {"
+        " repository(owner:$owner,name:$name) { pullRequest(number:$number) { " + fields + " } } }"
+    )
+    pr = gh_json(
+        "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}",
+        "-F", f"number={number}", stop=stop, quick=True,
+    )
+    for key in ("data", "repository", "pullRequest"):
+        pr = pr.get(key) if isinstance(pr, dict) else None
+    if not isinstance(pr, dict):
+        raise GitHubUnavailable(f"GitHub no pudo confirmar los metadatos del PR #{number}.")
+    return pr
+
+
 def own_pr_state(number, *, stop):
     try:
         detail = gh_json(f"repos/{UPSTREAM}/pulls/{number}", stop=stop)
     except GitHubDiffUnavailable:
-        owner, name = UPSTREAM.split("/")
-        query = (
-            "query($owner:String!, $name:String!, $number:Int!) {"
-            " repository(owner:$owner,name:$name) { pullRequest(number:$number) { state baseRefName } } }"
-        )
-        pr = gh_json(
-            "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}",
-            "-F", f"number={number}", stop=stop, quick=True,
-        )
-        for key in ("data", "repository", "pullRequest"):
-            pr = pr.get(key) if isinstance(pr, dict) else None
-        if isinstance(pr, dict) and pr.get("state") in ("OPEN", "CLOSED", "MERGED") and isinstance(pr.get("baseRefName"), str):
+        pr = github_pr_metadata(number, "state baseRefName", stop=stop)
+        if pr.get("state") in ("OPEN", "CLOSED", "MERGED") and isinstance(pr.get("baseRefName"), str):
             return pr["state"] == "OPEN" and pr["baseRefName"] == "main"
         raise GitHubUnavailable(f"GitHub no pudo confirmar el estado del PR #{number}.")
     if not isinstance(detail, dict) or detail.get("state") not in ("open", "closed"):
@@ -652,14 +714,15 @@ def pr_diff_proof_paths(number, *, stop=None):
     return set(GITHUB_PROOF_DIFF.findall(result.stdout)) if result.returncode == 0 else set()
 
 
-def find_pending_proofs(problem_ids, *, stop=None, quick=False, directory="proofs"):
+def find_pending_proofs(problem_ids, *, stop=None, quick=False, directory="proofs", worktree=None):
     if not problem_ids:
         return {}
     quoted = [f'"{problem_id}"' for problem_id in problem_ids]
     titles = " OR ".join(quoted)
     if len(quoted) > 1 and len(titles) > 185:
         midpoint = len(quoted) // 2
-        return find_pending_proofs(problem_ids[:midpoint], stop=stop, quick=quick, directory=directory) | find_pending_proofs(problem_ids[midpoint:], stop=stop, quick=quick, directory=directory)
+        options = dict(stop=stop, quick=quick, directory=directory, worktree=worktree)
+        return find_pending_proofs(problem_ids[:midpoint], **options) | find_pending_proofs(problem_ids[midpoint:], **options)
     selector = titles if len(quoted) == 1 else f"({titles})"
     search = gh_json(
         "search/issues", "--method", "GET", "-F", "per_page=100",
@@ -677,7 +740,7 @@ def find_pending_proofs(problem_ids, *, stop=None, quick=False, directory="proof
             raise GitHubUnavailable("GitHub no pudo confirmar los PR de este objetivo.")
         found = {}
         for problem_id in problem_ids:
-            found.update(find_pending_proofs([problem_id], stop=stop, quick=quick, directory=directory))
+            found.update(find_pending_proofs([problem_id], stop=stop, quick=quick, directory=directory, worktree=worktree))
         return found
     remaining = {f"{directory}/{problem_id}.lean": problem_id for problem_id in problem_ids}
     found = {}
@@ -693,7 +756,7 @@ def find_pending_proofs(problem_ids, *, stop=None, quick=False, directory="proof
             continue
         pr = OpenProofPR(item["number"], (item.get("user") or {}).get("login") or "")
         try:
-            paths = pr_proof_paths(pr.number, stop=stop, quick=quick)
+            paths = pr_proof_paths(pr.number, stop=stop, quick=quick, worktree=worktree)
         except GitHubUnavailable as error:
             if not quick:
                 raise
@@ -746,7 +809,7 @@ def own_open_proof(run, problem_id, *, stop=None, directory="proofs"):
                 number = item["number"]
                 updated = item.get("updated_at")
                 cache = run.own_pr_files.get(number)
-                paths = cache[1] if updated and cache and cache[0] == updated else pr_proof_paths(number, stop=stop)
+                paths = cache[1] if updated and cache and cache[0] == updated else pr_proof_paths(number, stop=stop, worktree=run.root)
                 active[number] = (updated, paths)
                 run.own_pr_files[number] = (updated, paths)
                 pr = OpenProofPR(number, owner)
@@ -766,7 +829,7 @@ def own_open_proof(run, problem_id, *, stop=None, directory="proofs"):
     pr = run.own_pr_index.get(path)
     if pr is None:
         return None
-    if own_pr_state(pr.number, stop=stop) and path in pr_proof_paths(pr.number, stop=stop):
+    if own_pr_state(pr.number, stop=stop) and path in pr_proof_paths(pr.number, stop=stop, worktree=run.root):
         return pr
     run.own_pr_index.pop(path, None)
     return None
@@ -1731,7 +1794,7 @@ def batch_pending_prs(run, paths):
         ids = [Path(path).stem for path in paths if path not in found and path.startswith(f"{directory}/")]
         found.update({
             f"{directory}/{problem_id}.lean": pr
-            for problem_id, pr in find_pending_proofs(ids, stop=stop, directory=directory).items()
+            for problem_id, pr in find_pending_proofs(ids, stop=stop, directory=directory, worktree=run.root).items()
         })
     return found
 
