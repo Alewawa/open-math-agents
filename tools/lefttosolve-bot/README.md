@@ -182,7 +182,7 @@ python3 tools/lefttosolve-bot/lefttosolve_bot.py enviar-al-sitio \
   --repo ../oma-trabajo --cuenta TU_USUARIO --clave-ssh ~/.ssh/id_ed25519
 ```
 
-El comando comprueba el objetivo y las dependencias de `main` con lecturas de API. Omite archivos con un PR conocido, con una prueba en `main` o incluidos en un lote ya preparado. Los PR recientes se consultan en el índice de Left to Solve, que se actualiza periódicamente. El envío directo firma los archivos localmente y los manda solo cuando la API anuncia el modo `live`. Cada archivo recibido queda registrado en el historial con su enlace. Los archivos aplazados se conservan en cola. [API de envíos de Left to Solve](https://lefttosolve.com/api/submit)
+El comando comprueba el objetivo y las dependencias del commit exacto de `main`. Reutiliza el árbol local si está disponible y consulta GitHub REST por directorio o archivo si hace falta. Puede enviar los archivos comprobados cuando una ruta distinta sigue sin confirmar. Omite archivos con un PR conocido, con una prueba en `main` o incluidos en un lote ya preparado. Los PR recientes se consultan en el índice de Left to Solve, que se actualiza periódicamente. El envío directo firma los archivos localmente y los manda solo cuando la API anuncia el modo `live`. Cada archivo recibido queda registrado en el historial con su enlace. Los archivos aplazados se conservan en cola. [API de envíos de Left to Solve](https://lefttosolve.com/api/submit)
 
 ## Progreso y pasos de reducción
 

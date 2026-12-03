@@ -2467,33 +2467,90 @@ def prepare_live_batch(args, site, root, folder):
             say("Los archivos guardados siguen pendientes de las comprobaciones de publicación.")
 
 
-def site_main_blobs(paths, *, stop):
+def main_tree_entries(revision, *, stop, exact_tree=False):
+    reply = gh_json(f"repos/{UPSTREAM}/git/trees/{revision}", quick=True, timeout=15, stop=stop)
+    if (not isinstance(reply, dict) or reply.get("truncated") is not False or not isinstance(reply.get("tree"), list)
+            or (exact_tree and reply.get("sha") != revision)):
+        raise GitHubUnavailable("GitHub devolvió un árbol incompleto de main.")
+    entries = {}
+    for item in reply["tree"]:
+        if (not isinstance(item, dict) or not isinstance(item.get("path"), str)
+                or not isinstance(item.get("sha"), str) or not re.fullmatch(r"[0-9a-f]{40}", item["sha"])):
+            raise GitHubUnavailable("GitHub devolvió una ruta de main incompleta.")
+        entries[item["path"]] = item
+    return entries
+
+
+def main_blob_at_path(path, revision, *, stop, timeout):
+    endpoint = f"repos/{UPSTREAM}/contents/{quote(path, safe='/')}?ref={revision}"
+    response = command(["gh", "api", endpoint, "-H", "Accept: application/vnd.github.object+json"],
+                       timeout=timeout, check=False, stop=stop)
+    try:
+        entry = json.loads(response.stdout)
+    except ValueError:
+        entry = None
+    if isinstance(entry, dict):
+        if response.returncode and entry.get("status") in (404, "404") and entry.get("message") == "Not Found":
+            return None
+        sha = entry.get("sha")
+        if (response.returncode == 0 and entry.get("path") == path and entry.get("type") == "file"
+                and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha)):
+            return sha
+    raise GitHubUnavailable(f"GitHub no confirmó {path}. {short_message(response.stderr)}")
+
+
+def site_main_blobs(root, paths, *, stop):
+    """Una ruta ausente vale None. Una ruta sin comprobar queda fuera del resultado."""
     ref = gh_json(f"repos/{UPSTREAM}/git/ref/heads/main", quick=True, stop=stop)
     object_ref = ref.get("object") if isinstance(ref, dict) else None
     revision = object_ref.get("sha") if isinstance(object_ref, dict) else None
     if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise GitHubUnavailable("GitHub no confirmó el commit de main.")
-    owner, repo = UPSTREAM.split("/")
-    aliases = {f"p{index}": path for index, path in enumerate(sorted(paths))}
-    fields = " ".join(
-        f"{alias}:object(expression:{json.dumps(f'{revision}:{path}')}) {{ oid }}"
-        for alias, path in aliases.items()
-    )
-    query = f"query {{ repository(owner:{json.dumps(owner)},name:{json.dumps(repo)}) {{ {fields} }} }}"
-    reply = gh_json("graphql", "-f", f"query={query}", quick=True, timeout=18, stop=stop)
-    data = reply.get("data") if isinstance(reply, dict) and not reply.get("errors") else None
-    blobs = data.get("repository") if isinstance(data, dict) else None
-    if not isinstance(blobs, dict) or not aliases.keys() <= blobs.keys():
-        raise GitHubUnavailable("GitHub no confirmó las rutas de main.")
+
+    # Reutiliza el commit exacto del checkout si todos sus árboles ya están disponibles.
+    with suppress(BotError):
+        rows = git(root, "ls-tree", "-z", revision, "--", *paths,
+                   env=dict(os.environ, GIT_NO_LAZY_FETCH="1"), timeout=3, stop=stop).stdout
+        result = dict.fromkeys(paths)
+        for row in rows.split("\0"):
+            if row:
+                metadata, path = row.split("\t", 1)
+                result[path] = metadata.split()[2]
+        return result, False
+
     result = {}
-    for alias, path in aliases.items():
-        value = blobs[alias]
-        if value is not None:
-            oid = value.get("oid") if isinstance(value, dict) else None
-            if not isinstance(oid, str) or not re.fullmatch(r"[0-9a-f]{40}", oid):
-                raise GitHubUnavailable(f"GitHub no confirmó la versión de {path} en main.")
-            result[path] = oid
-    return result
+    try:
+        directories = main_tree_entries(revision, stop=stop)
+        for directory in dict.fromkeys(path.partition("/")[0] for path in paths):
+            entry = directories.get(directory)
+            selected = [path for path in paths if path.startswith(f"{directory}/")]
+            if entry is None:
+                result.update(dict.fromkeys(selected))
+            elif entry.get("type") == "tree":
+                try:
+                    tree = main_tree_entries(entry["sha"], stop=stop, exact_tree=True)
+                except BotError as error:
+                    if re.search(r"\b429\b|rate limit", str(error), re.IGNORECASE):
+                        return result, True
+                    continue
+                result.update((path, tree.get(path.partition("/")[2], {}).get("sha")) for path in selected)
+    except BotError as error:
+        if re.search(r"\b429\b|rate limit", str(error), re.IGNORECASE):
+            return result, True
+
+    deadline = time.monotonic() + 35
+    for path in paths:
+        if path in result:
+            continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            result[path] = main_blob_at_path(path, revision, stop=stop, timeout=min(10, remaining))
+        except BotError as error:
+            if re.search(r"\b429\b|rate limit", str(error), re.IGNORECASE):
+                return result, True
+    return result, False
 
 
 def site_batch_files(run, jobs, own_submissions):
@@ -2516,12 +2573,20 @@ def site_batch_files(run, jobs, own_submissions):
     if status != 200 or not isinstance(pending_index.get("earliest"), dict):
         raise SiteUnavailable("Left to Solve no confirmó su índice de PR pendientes.")
     pending = pending_index["earliest"]
-    main = site_main_blobs(targets | {row[5] for row in checks.values()}, stop=run.stop)
+    checks = {path: row for path, row in checks.items() if path not in pending and row[4] not in pending}
+    if not checks:
+        say("Left to Solve indica que estos archivos ya tienen un PR pendiente.")
+        return {}
+    paths = list(dict.fromkeys(name for path, row in checks.items() for name in (path, row[4], row[5])))
+    main, limited = site_main_blobs(run.root, paths, stop=run.stop)
     files = {}
     for path, (item, entry, signature, digest, proof, parent) in checks.items():
         problem_id = item["id"]
-        if path in pending or proof in pending or path in main or proof in main:
+        if main.get(path) is not None or main.get(proof) is not None:
             say(f"{problem_id} · ya aparece un PR pendiente o un archivo en main.")
+            continue
+        if not {path, proof, parent} <= main.keys():
+            say(f"{problem_id} · sigue en cola. GitHub no confirmó todas sus rutas en main.")
             continue
         local_parent = run.root / parent
         local_oid = git(run.root, "hash-object", "--no-filters", "--", parent, stop=run.stop).stdout.strip() if local_parent.is_file() else None
@@ -2538,6 +2603,8 @@ def site_batch_files(run, jobs, own_submissions):
             say(f"{problem_id} · el objetivo o el archivo no coincide con lo verificado.")
             continue
         files[path] = (entry, source, digest)
+    if limited and not files:
+        raise GitHubUnavailable("GitHub limitó las consultas REST de main. El lote sigue guardado para otro intento.")
     return files
 
 
