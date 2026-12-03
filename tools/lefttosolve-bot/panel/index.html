@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Seguimiento local de los problemas, pruebas de Lean y PR del bot de Left to Solve.">
+  <meta name="description" content="Seguimiento local de los problemas, pruebas, reducciones y envíos del bot de Left to Solve.">
   <title>Monitor del bot · Left to Solve</title>
   <link rel="stylesheet" href="/panel.css">
   <script src="/panel.js" defer></script>
@@ -32,14 +32,14 @@
           <dd class="metric-note" id="capacity-note">Capacidad de la ejecución</dd>
         </div>
         <div class="metric">
-          <dt>Pruebas verificadas</dt>
+          <dt>Archivos verificados</dt>
           <dd id="verified-count">–</dd>
           <dd class="metric-note">Aceptadas por Lean localmente</dd>
         </div>
         <div class="metric">
-          <dt>PR enviados</dt>
+          <dt>Archivos enviados</dt>
           <dd id="submitted-count">–</dd>
-          <dd class="metric-note">Publicados en GitHub</dd>
+          <dd class="metric-note">Por API o por PR</dd>
         </div>
         <div class="metric">
           <dt>Objetivos omitidos</dt>
@@ -77,12 +77,22 @@
             <span class="select-wrap">
               <select id="status-filter">
                 <option value="">Todos</option>
-                <option value="enviado">PR enviado</option>
+                <option value="enviado">Enviado</option>
                 <option value="verificado">Verificado</option>
                 <option value="omitido">Omitido</option>
                 <option value="pr-pendiente">PR abierto</option>
                 <option value="en-cola">En cola de envío</option>
                 <option value="intentado">Intentado</option>
+              </select>
+            </span>
+          </label>
+          <label class="field">
+            <span>Tipo de archivo</span>
+            <span class="select-wrap">
+              <select id="type-filter">
+                <option value="">Todos</option>
+                <option value="proof">Pruebas</option>
+                <option value="reduction">Reducciones</option>
               </select>
             </span>
           </label>

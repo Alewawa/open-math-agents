@@ -3,7 +3,7 @@
 const elements = Object.fromEntries([
   "connection", "session-info", "active-count", "capacity-note", "verified-count",
   "submitted-count", "skipped-count", "account-note", "active-items", "history-items",
-  "search", "status-filter", "history-footer", "history-count", "more",
+  "search", "status-filter", "type-filter", "history-footer", "history-count", "more",
 ].map(id => [id, document.getElementById(id)]));
 
 const outcomes = {
@@ -13,6 +13,7 @@ const outcomes = {
   intentado: ["Intentado", "neutral"],
   "pr-pendiente": ["PR abierto", "skipped"],
 };
+const receiptUrl = /^https:\/\/lefttosolve\.com\/(?:r\/\d+|api\/submissions\/[0-9a-f]{24})$/;
 const dateFormat = new Intl.DateTimeFormat("es-PE", { dateStyle: "medium", timeStyle: "short" });
 const pageSize = 30;
 let limit = pageSize;
@@ -47,11 +48,18 @@ function link(url, label, className, host) {
   }
 }
 
-function problemCell(item) {
+function submissionType(item) {
+  if (typeof item.artifact === "string" && item.artifact.startsWith("reductions/")) return "reduction";
+  if (item.queued || ["verificado", "enviado"].includes(item.status)) return "proof";
+  return "";
+}
+
+function problemCell(item, type) {
   const cell = element("td", "problem-cell");
   const url = "https://lefttosolve.com/p/" + encodeURIComponent(item.id);
   cell.append(link(url, item.id, "problem"));
   const metadata = [];
+  if (type) metadata.push(type === "reduction" ? "Reducción" : "Prueba");
   if (item.kind === "step") metadata.push("Paso de reducción");
   if (Number.isFinite(item.difficulty)) metadata.push(item.difficulty + "/100");
   if (Number.isFinite(item.points)) metadata.push(item.points + " pt");
@@ -80,7 +88,7 @@ function phaseTone(phase) {
   return "neutral";
 }
 
-function renderActive(items, running) {
+function renderActive(items, running, recorded) {
   if (!items.length) {
     elements["active-items"].replaceChildren(emptyRow(
       running ? "El bot está preparando los siguientes objetivos." : "No hay problemas en curso.", 4,
@@ -94,7 +102,9 @@ function renderActive(items, running) {
     phase.append(pill(item.phase, phaseTone(item.phase)));
     const time = element("td", "nowrap");
     time.dataset.timer = String(item.time);
-    row.append(problemCell(item), phase, element("td", "nowrap", "Cuenta " + item.account), time);
+    const previous = item.publishing ? recorded.get(item.id) : null;
+    row.append(problemCell(item, previous ? submissionType(previous) : ""), phase,
+      element("td", "nowrap", "Cuenta " + item.account), time);
     return row;
   });
   elements["active-items"].replaceChildren(...rows);
@@ -132,10 +142,12 @@ function detailsFor(item) {
 function renderHistory() {
   const query = elements.search.value.trim().toLowerCase();
   const status = elements["status-filter"].value;
+  const type = elements["type-filter"].value;
   const matching = history.filter(item => {
     const matchesStatus = status === "en-cola" ? item.queued
       : status === "pr-pendiente" ? Boolean(item.pending_pr) : item.status === status;
-    return (!query || item.id.toLowerCase().includes(query)) && (!status || matchesStatus);
+    return (!query || item.id.toLowerCase().includes(query)) && (!status || matchesStatus)
+      && (!type || submissionType(item) === type);
   });
   const opened = new Set(
     Array.from(elements["history-items"].querySelectorAll("details[open]"), node => node.dataset.problem),
@@ -143,15 +155,21 @@ function renderHistory() {
   const rows = matching.slice(0, limit).map(item => {
     const row = element("tr");
     const result = element("td");
-    const outcome = item.pending_pr ? "pr-pendiente" : item.status === "pr-pendiente" ? "" : item.status;
+    const receipt = receiptUrl.test(item.url || "")
+      ? link(item.url, "Ver recibo en Left to Solve", "pr-link", "lefttosolve.com") : null;
+    const direct = item.channel === "site" || receipt !== null;
+    let outcome = item.status === "pr-pendiente" ? "" : item.status;
+    if (item.pending_pr) outcome = "pr-pendiente";
     const [label, tone] = outcomes[outcome] || ["Registrado", "neutral"];
     if (item.queued) {
-      result.append(pill(item.artifact ? "Reducción en cola" : "Prueba en cola", "neutral"));
+      result.append(pill("En cola de envío", "neutral"));
+    } else if (direct && outcome === "enviado") {
+      result.append(pill("Recibido por API", "submitted"));
     } else {
       result.append(pill(label, tone));
     }
-    const pr = link(item.pending_pr || item.url, "Ver PR en GitHub", "pr-link", "github.com");
-    if (pr) result.append(pr);
+    const submissionLink = receipt || link(item.pending_pr || item.url, "Ver PR en GitHub", "pr-link", "github.com");
+    if (submissionLink) result.append(submissionLink);
     const details = detailsFor(item);
     if (details) {
       details.open = opened.has(item.id);
@@ -159,7 +177,7 @@ function renderHistory() {
     }
     const timestamp = item.updated_at || item.time;
     const date = Number.isFinite(timestamp) ? dateFormat.format(timestamp * 1000) : "–";
-    row.append(problemCell(item), result, element("td", "nowrap", date));
+    row.append(problemCell(item, submissionType(item)), result, element("td", "nowrap", date));
     return row;
   });
   elements["history-items"].replaceChildren(...(rows.length ? rows : [
@@ -189,7 +207,7 @@ function render(data) {
         "Cuenta " + (index + 1) + " · " + solving.filter(item => item.account === index + 1).length,
       ).join("  /  ")
     : "";
-  renderActive(active, data.running);
+  renderActive(active, data.running, new Map(data.history.map(item => [item.id, item])));
   renderHistory();
 }
 
@@ -211,7 +229,7 @@ async function refresh() {
   }
 }
 
-for (const key of ["search", "status-filter"]) {
+for (const key of ["search", "status-filter", "type-filter"]) {
   elements[key].addEventListener(key === "search" ? "input" : "change", () => {
     limit = pageSize;
     renderHistory();

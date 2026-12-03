@@ -223,7 +223,7 @@ A partir de esta versión, el bot guarda el estado de los problemas en curso aut
 python3 tools/lefttosolve-bot/lefttosolve_bot.py panel --repo ../oma-trabajo
 ```
 
-Abre [localhost:8765](http://localhost:8765) en el navegador de Windows. El panel local muestra la fase, la cuenta y el tiempo de cada problema. También permite buscar en el historial y abrir los PR o las referencias. Ctrl+C en la terminal del panel lo cierra.
+Abre [localhost:8765](http://localhost:8765) en el navegador de Windows. El panel local muestra la fase, la cuenta y el tiempo de cada problema. En el historial puedes filtrar pruebas y reducciones por tipo de archivo. Cada resultado enviado tiene un enlace a su recibo de Left to Solve o a su PR de GitHub. Ctrl+C en la terminal del panel lo cierra.
 
 Añade `--progreso` para ver cuándo Codex busca una prueba, cuándo espera a Lean y cuándo pasa a GitHub. Los mensajes periódicos indican qué fase sigue activa. El sitio también muestra las reservas activas. [Left to Solve en vivo](https://lefttosolve.com/live)
 
