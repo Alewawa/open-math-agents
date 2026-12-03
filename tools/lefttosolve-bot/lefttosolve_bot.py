@@ -496,7 +496,7 @@ def gh_json(endpoint, *args, cwd=None, stop=None, quick=False):
                 issue = "GitHub devolvió una respuesta JSON vacía o incompleta"
         if delay is None:
             message = "GitHub no pudo confirmar la consulta." if quick else "GitHub sigue sin responder tras varios intentos."
-            raise GitHubUnavailable(f"{message} {issue}")
+            raise GitHubUnavailable(f"{message} {endpoint}: {issue}")
         if "429" in issue or "rate limit" in issue.lower():
             delay = max(delay, 60)
         say(f"GitHub · {issue}. Reintento en {delay} s.")
@@ -1545,7 +1545,7 @@ def publish_from_disk(run, item, entry, signature, digest):
                 say(f"{problem_id} · etapa de envío {time.monotonic() - started:.1f} s")
 
 
-def batch_pr_on_head(batch, *, stop):
+def batch_pr_on_head(root, batch, *, stop):
     pulls = gh_json(
         f"repos/{UPSTREAM}/pulls", "--method", "GET",
         "-f", f"head={batch['head']}", "-f", "base=main", "-f", "state=all", stop=stop,
@@ -1558,8 +1558,13 @@ def batch_pr_on_head(batch, *, stop):
             raise GitHubUnavailable("GitHub devolvió un PR del lote incompleto.")
         if (pr.get("head") or {}).get("sha") != batch["commit"]:
             continue
-        if pr_proof_paths(pr["number"], stop=stop) != expected:
-            raise GitHubUnavailable("GitHub no confirmó los archivos de ese lote.")
+        # GitHub confirma el SHA del PR. Git local puede verificar el mismo objeto
+        # aunque el servidor tenga deshabilitada temporalmente la vista de cambios.
+        changed = git(
+            root, "diff", "--name-only", "--no-renames", "-z", batch["base"], batch["commit"], "--", stop=stop,
+        ).stdout
+        if set(changed.rstrip("\0").split("\0")) != expected:
+            raise BotError("El commit del PR recuperado no coincide con los archivos guardados del lote.")
         return OpenProofPR(pr["number"]).url
     if pulls:
         raise GitHubUnavailable("La rama del lote apunta a otra revisión en GitHub.")
@@ -1568,7 +1573,7 @@ def batch_pr_on_head(batch, *, stop):
 
 def send_batch(run, batch, *, recheck):
     stop = run.stop
-    if url := batch_pr_on_head(batch, stop=stop):
+    if url := batch_pr_on_head(run.root, batch, stop=stop):
         return url
     owner, _, branch = batch["head"].partition(":")
     if not run.user:
@@ -1600,7 +1605,7 @@ def send_batch(run, batch, *, recheck):
     url = result.stdout.strip()
     if result.returncode == 0 and re.fullmatch(rf"https://github\.com/{re.escape(UPSTREAM)}/pull/[1-9][0-9]*", url):
         return url
-    if url := batch_pr_on_head(batch, stop=stop):
+    if url := batch_pr_on_head(run.root, batch, stop=stop):
         return url
     raise GitHubUnavailable(f"GitHub no confirmó el PR del lote. {short_message(result.stderr or result.stdout)}")
 
