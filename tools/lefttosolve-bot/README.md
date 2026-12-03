@@ -133,6 +133,16 @@ python3 tools/lefttosolve-bot/lefttosolve_bot.py ver-lote --repo ../oma-trabajo
 
 Para preparar únicamente los archivos pendientes en modo manual, ejecuta `enviar-pendientes --pr-manual --repo ../oma-trabajo --max-dificultad 65` con el checkout libre.
 
+### Agrupar ahora mientras el bot trabaja
+
+Desde otra terminal, `preparar-lote` agrupa hasta 20 pruebas o reducciones guardadas y verificadas. Si el bot ya preparó su propio lote, el comando reutiliza esa rama. Si sigue trabajando con `--cola-envios --pr-manual` y aún no tiene un lote preparado, el comando puede armar uno de inmediato. Guarda la revisión aparte del historial activo y sube la rama a tu fork. La verificación de Lean puede seguir durante la preparación.
+
+```bash
+python3 tools/lefttosolve-bot/lefttosolve_bot.py preparar-lote --repo ../oma-trabajo
+```
+
+Abre el enlace y pulsa **Create pull request**. También puedes ejecutar el mismo comando con `--enviar` para crear el PR desde la terminal. El comando comprueba los objetivos, los PR pendientes y las dependencias al preparar la rama, y vuelve a comprobarlos si lo ejecutas con `--enviar` más tarde. Con un bot activo en modo automático, el comando comparte la rama que ya haya preparado el publicador.
+
 ### Reserva tardía sin cola persistente
 
 `--reservar-al-verificar` obtiene el enunciado y el esqueleto desde la ficha pública. Antes de usar Codex o Lean, el bot hace una consulta breve a GitHub y pasa a otro objetivo si encuentra un PR abierto que contiene el archivo exacto. El panel muestra el enlace y conserva cualquier prueba local. Si esa consulta falla, el trabajo local puede continuar con los objetivos sin un PR conocido. Con `--create-pr`, el bot vuelve a comprobar GitHub y solicita la reserva exacta solo si puede publicar. Si GitHub falla durante el envío, la prueba queda guardada. [Guía de Left to Solve](https://lefttosolve.com/join.txt)

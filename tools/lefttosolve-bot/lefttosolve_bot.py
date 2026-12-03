@@ -1214,6 +1214,8 @@ class Run:
     user: dict
     folder: Path
     journal: dict
+    publication_root: Path | None = None
+    verified_root: Path | None = None
     state_lock: threading.Lock = field(default_factory=threading.Lock)
     checker_lock: threading.Lock = field(default_factory=threading.Lock)
     publish_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -1773,8 +1775,8 @@ def batch_branch_ready(root, batch, *, stop):
 
 
 def send_batch(run, batch, *, recheck):
-    stop = run.stop
-    if url := batch_pr_on_head(run.root, batch, stop=stop):
+    root, stop = run.publication_root or run.root, run.stop
+    if url := batch_pr_on_head(root, batch, stop=stop):
         return url
     owner = batch["head"].partition(":")[0]
     if not run.user:
@@ -1783,16 +1785,16 @@ def send_batch(run, batch, *, recheck):
         raise BotError(f"El lote pendiente está asociado a la cuenta de GitHub {owner}.")
     if recheck:
         # Si el PR no llegó a crearse, no publiques una revisión preparada antes de una caída.
-        git(run.root, "fetch", "--depth=1", "--no-tags", UPSTREAM_GIT, "refs/heads/main", timeout=180, stop=stop)
-        changed = git(run.root, "diff", "--name-only", batch["base"], "FETCH_HEAD", "--", *batch["dependencies"], stop=stop)
+        git(root, "fetch", "--depth=1", "--no-tags", UPSTREAM_GIT, "refs/heads/main", timeout=180, stop=stop)
+        changed = git(root, "diff", "--name-only", batch["base"], "FETCH_HEAD", "--", *batch["dependencies"], stop=stop)
         paths = {file["path"] for file in batch["files"].values()}
         paths.update(f"proofs/{problem_id}.lean" for problem_id in batch["files"])
         if changed.stdout or any(batch_pending_prs(run, paths)):
             return None
-    if not batch_branch_ready(run.root, batch, stop=stop):
+    if not batch_branch_ready(root, batch, stop=stop):
         fork, ref = batch_fork_ref(batch)
         git(
-            run.root, "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
+            root, "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
             "push", fork, f"{batch['commit']}:{ref}", timeout=120, stop=stop,
         )
     if getattr(run.args, "pr_manual", False):
@@ -1800,11 +1802,11 @@ def send_batch(run, batch, *, recheck):
     result = command([
         "gh", "pr", "create", "--repo", UPSTREAM, "--base", "main", "--head", batch["head"],
         "--title", batch["title"], "--body", batch["body"],
-    ], run.root, timeout=90, check=False, stop=stop)
+    ], root, timeout=90, check=False, stop=stop)
     url = result.stdout.strip()
     if result.returncode == 0 and re.fullmatch(rf"https://github\.com/{re.escape(UPSTREAM)}/pull/[1-9][0-9]*", url):
         return url
-    if url := batch_pr_on_head(run.root, batch, stop=stop):
+    if url := batch_pr_on_head(root, batch, stop=stop):
         return url
     raise GitHubUnavailable(f"GitHub no confirmó el PR del lote. {short_message(result.stderr or result.stdout)}")
 
@@ -1938,6 +1940,7 @@ def batch_targets(run, jobs):
         run.user = github_account(create_pr=True, stop=run.stop)
     waiting, deferred = batch_pending_prs(run, set(paths) | {f"proofs/{job[0]['id']}.lean" for job in paths.values()})
     ready, retry = {}, []
+    verified = run.verified_root or run.folder / "verified"
     for path, job in paths.items():
         item, entry, signature, digest = job
         problem_id = item["id"]
@@ -1971,7 +1974,7 @@ def batch_targets(run, jobs):
                 elif publication_signature(run, item, current) != signature:
                     entry["reason"] = "El objetivo cambió. El archivo requiere otra verificación."
                 else:
-                    source = (run.folder / "verified" / f"{problem_id}.lean").read_text(encoding="utf-8")
+                    source = (verified / f"{problem_id}.lean").read_text(encoding="utf-8")
                     if hashlib.sha256(source.encode()).hexdigest() == digest:
                         ready[path] = (entry, source, digest)
                         continue
@@ -1991,7 +1994,7 @@ def batch_targets(run, jobs):
 def stage_batch(run, files, manifest):
     if not files:
         return set()
-    root, stop = run.root, run.stop
+    root, stop = run.publication_root or run.root, run.stop
     git(root, "fetch", "--depth=1", "--no-tags", UPSTREAM_GIT, "refs/heads/main", timeout=180, stop=stop)
     base = git(root, "rev-parse", "FETCH_HEAD", stop=stop).stdout.strip()
     check_paths = set(files)
@@ -2013,7 +2016,7 @@ def stage_batch(run, files, manifest):
             dependency = f"reductions/{reduction}.lean" if reduction else f"statements/{problem_id}.lean"
             if path in on_main or f"proofs/{problem_id}.lean" in on_main:
                 entry["reason"] = "Ya existe un archivo para este objetivo en main."
-            elif dependency not in on_main and (reduction or (root / dependency).is_file()):
+            elif dependency not in on_main and (reduction or (run.root / dependency).is_file()):
                 entry["reason"] = "Envío en cola hasta que la dependencia esté en main."
                 run.record(entry)
                 deferred.add(problem_id)
@@ -2021,7 +2024,8 @@ def stage_batch(run, files, manifest):
             elif reduction and on_main[dependency] != entry.get("reduction_blob"):
                 entry["reason"] = "La reducción requerida cambió. Actualiza el checkout y vuelve a verificar."
             else:
-                local = git(root, "hash-object", "--no-filters", "--", dependency, stop=stop).stdout.strip() if (root / dependency).is_file() else None
+                local_dependency = run.root / dependency
+                local = git(run.root, "hash-object", "--no-filters", "--", dependency, stop=stop).stdout.strip() if local_dependency.is_file() else None
                 if local == on_main.get(dependency):
                     blob = git(root, "hash-object", "-w", "--stdin", data=source, stop=stop).stdout.strip()
                     git(root, "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}", env=index, stop=stop)
@@ -2057,7 +2061,7 @@ def stage_batch(run, files, manifest):
 def finish_batch(run, manifest, *, recheck=True):
     batch = json.loads(manifest.read_text(encoding="utf-8"))
     if getattr(run.args, "pr_manual", False) and batch.get("review_ready"):
-        url = batch_pr_on_head(run.root, batch, stop=run.stop)
+        url = batch_pr_on_head(run.publication_root or run.root, batch, stop=run.stop)
         if url is None:
             return False
     else:
@@ -2078,6 +2082,8 @@ def finish_batch(run, manifest, *, recheck=True):
             for key in ("dispatch", "pending_pr", "reason"):
                 entry.pop(key, None)
             entry.update(status="enviado", url=url, pr_head=batch["head"])
+            if run.publication_root is not None:
+                entry["sent_digest"] = file["digest"]
             entries.append(entry)
     if entries:
         run.record_many(entries)
@@ -2103,6 +2109,161 @@ def show_batch(root, folder):
         say("El lote está guardado. Su rama todavía está pendiente de subirse a GitHub.")
 
 
+def verified_batch_jobs(run):
+    with run.state_lock:
+        saved = [entry.copy() for entry in run.journal.values() if entry.get("status") == "verificado"]
+    for entry in sorted(saved, key=lambda entry: entry.get("time", 0)):
+        dispatch = entry.get("dispatch")
+        problem_id, kind = entry.get("id"), entry.get("kind")
+        if not isinstance(dispatch, dict) or not isinstance(problem_id, str) or not PROBLEM_ID.fullmatch(problem_id):
+            continue
+        signature, digest = dispatch.get("signature"), dispatch.get("digest")
+        if not all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) for value in (signature, digest)):
+            continue
+        if entry.get("artifact") and not is_reduction_path(problem_id, entry["artifact"]):
+            continue
+        difficulty = entry.get("difficulty")
+        if kind not in ("open", "step") or type(difficulty) is not int or not 1 <= difficulty <= run.args.max_difficulty:
+            continue
+        item = {"id": problem_id, "kind": kind, "difficulty": difficulty, "points": entry.get("points")}
+        if kind == "step":
+            match = STEP_ID.fullmatch(problem_id)
+            if not match or match[1] != entry.get("reduction"):
+                continue
+            item.update(reduction=match[1], parent=match[1].rsplit(".R", 1)[0])
+        yield item, entry, signature, digest
+
+
+def manually_publishing_process(lock):
+    info = os.fstat(lock.fileno())
+    try:
+        with Path("/proc/locks").open(encoding="ascii") as records:
+            for record in records:
+                parts = record.split()
+                if parts[1:4] != ["FLOCK", "ADVISORY", "WRITE"] or len(parts) < 6:
+                    continue
+                major, minor, inode = parts[5].split(":")
+                if (int(major, 16), int(minor, 16), int(inode)) != (
+                    os.major(info.st_dev), os.minor(info.st_dev), info.st_ino,
+                ):
+                    continue
+                command_line = Path(f"/proc/{int(parts[4])}/cmdline").read_bytes().split(b"\0")
+                args = [os.fsdecode(value) for value in command_line]
+                return (
+                    any(Path(value).name == "lefttosolve_bot.py" for value in args)
+                    and "ejecutar" in args and "--cola-envios" in args and "--pr-manual" in args
+                )
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def require_manual_batch_source(lock):
+    try:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError as error:
+        if not manually_publishing_process(lock):
+            raise BotError(
+                "El bot activo puede publicar automáticamente. Usa ver-lote para consultar su propia rama "
+                "cuando esté preparada. La preparación paralela requiere que el bot activo use --pr-manual.",
+            ) from error
+
+
+def read_batch_journal(path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+
+
+def review_run(args, site, root, folder, review):
+    journal = read_batch_journal(folder / "state.json")
+    prior = read_batch_journal(review / "state.json")
+    for problem_id, entry in journal.items():
+        sent = prior.get(problem_id, {})
+        digest = entry.get("dispatch", {}).get("digest")
+        if sent.get("status") == "enviado" and digest and sent.get("sent_digest") == digest:
+            journal[problem_id] = sent
+    repo = review / "git"
+    if not (repo / "HEAD").is_file():
+        repo.mkdir(exist_ok=True)
+        git(repo, "init", "--bare", "--quiet")
+    objects = git(root, "rev-parse", "--path-format=absolute", "--git-path", "objects").stdout.strip()
+    (repo / "objects" / "info" / "alternates").write_text(objects + "\n", encoding="utf-8")
+    return Run(args, site, root, {}, review, journal, publication_root=repo, verified_root=folder / "verified")
+
+
+def use_prepared_batch(args, site, root, folder, review):
+    existing = read_batch_journal(folder / "pending-batch.json")
+    if not existing:
+        return False
+    sent = read_batch_journal(review / "state.json")
+    if any(
+        sent.get(problem_id, {}).get("sent_digest") == file["digest"]
+        and sent[problem_id].get("pr_head") != existing["head"]
+        for problem_id, file in existing["files"].items()
+    ):
+        return False
+    if not args.enviar or not batch_branch_ready(root, existing, stop=None):
+        show_batch(root, folder)
+        return True
+    run = review_run(args, site, root, folder, review)
+    # El publicador activo conserva su manifiesto y conciliará el PR de esta misma rama.
+    with tempfile.TemporaryDirectory(prefix="revision-", dir=review) as directory:
+        copy = Path(directory) / "lote.json"
+        save_progress(copy, existing)
+        finish_batch(run, copy)
+    return True
+
+
+def prepare_live_batch(args, site, root, folder):
+    if not (folder / "state.json").is_file():
+        say("Todavía no hay archivos verificados con datos de envío en ese checkout.")
+        return
+    review = folder / "revision-lote"
+    review.mkdir(parents=True, exist_ok=True)
+    manifest = review / "pending-batch.json"
+    with (review / "lock").open("a", encoding="utf-8") as gate:
+        try:
+            fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise BotError("Ya hay otra preparación o envío manual en curso.") from error
+        if not manifest.is_file() and use_prepared_batch(args, site, root, folder, review):
+            return
+        with (folder / "lock").open("a", encoding="utf-8") as source_lock:
+            try:
+                require_manual_batch_source(source_lock)
+            except BotError:
+                if use_prepared_batch(args, site, root, folder, review):
+                    return
+                raise
+            run = review_run(args, site, root, folder, review)
+            if manifest.is_file():
+                ready = read_batch_journal(manifest).get("review_ready")
+                if not finish_batch(run, manifest) and ready:
+                    show_batch(run.publication_root, review)
+                return
+            pending = list(verified_batch_jobs(run))
+            if not pending:
+                say("Todavía no hay archivos verificados con datos de envío en la cola.")
+                return
+            while pending:
+                model = pending[0][1].get("model")
+                same_model = [job for job in pending if job[1].get("model") == model][:BATCH_SIZE]
+                selected = {job[0]["id"] for job in same_model}
+                pending = [job for job in pending if job[0]["id"] not in selected]
+                files, _ = batch_targets(run, same_model)
+                stage_batch(run, files, manifest)
+                if manifest.is_file():
+                    require_manual_batch_source(source_lock)
+                    if use_prepared_batch(args, site, root, folder, review):
+                        manifest.unlink()
+                    else:
+                        finish_batch(run, manifest, recheck=False)
+                    return
+            say("Los archivos guardados siguen pendientes de las comprobaciones de publicación.")
+
+
 class Publisher:
     def __init__(self, run):
         self.run = run
@@ -2122,28 +2283,8 @@ class Publisher:
         return self
 
     def restore(self):
-        with self.run.state_lock:
-            saved = [entry.copy() for entry in self.run.journal.values() if entry.get("status") == "verificado"]
-        for entry in sorted(saved, key=lambda entry: entry.get("time", 0)):
-            dispatch = entry.get("dispatch")
-            problem_id, kind = entry.get("id"), entry.get("kind")
-            if not isinstance(dispatch, dict) or not isinstance(problem_id, str) or not PROBLEM_ID.fullmatch(problem_id):
-                continue
-            signature, digest = dispatch.get("signature"), dispatch.get("digest")
-            if not all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) for value in (signature, digest)):
-                continue
-            if entry.get("artifact") and not is_reduction_path(problem_id, entry["artifact"]):
-                continue
-            difficulty = entry.get("difficulty")
-            if kind not in ("open", "step") or type(difficulty) is not int or not 1 <= difficulty <= self.run.args.max_difficulty:
-                continue
-            item = {"id": problem_id, "kind": kind, "difficulty": difficulty, "points": entry.get("points")}
-            if kind == "step":
-                match = STEP_ID.fullmatch(problem_id)
-                if not match or match[1] != entry.get("reduction"):
-                    continue
-                item.update(reduction=match[1], parent=match[1].rsplit(".R", 1)[0])
-            self.submit(item, entry, signature, digest, when=time.monotonic() - BATCH_WAIT if self.batched else None)
+        for job in verified_batch_jobs(self.run):
+            self.submit(*job, when=time.monotonic() - BATCH_WAIT if self.batched else None)
         if self.jobs:
             say(f"Envíos verificados recuperados del disco: {len(self.jobs)}.")
 
@@ -3548,6 +3689,9 @@ def options():
     run = sub.add_parser("ejecutar", help="Intenta, verifica y publica pruebas de Lean.")
     send = sub.add_parser("enviar-pendientes", help="Revisa y publica únicamente pruebas verificadas del historial.")
     review = sub.add_parser("ver-lote", help="Muestra el enlace de GitHub si la rama del lote ya está subida.")
+    prepare = sub.add_parser("preparar-lote", help="Agrupa archivos verificados para revisión o envío manual.")
+    prepare.add_argument("--enviar", action="store_true", help="Abre el PR del lote en GitHub.")
+    prepare.set_defaults(model=None)
     send.set_defaults(
         create_pr=True, reservar_al_verificar=True, incluir_pasos=True, progreso=True,
         cola_envios=True, envio_por_lotes=True,
@@ -3621,12 +3765,16 @@ def options():
         "--perfil-codex", dest="codex_profiles", type=Path, action="append", metavar="RUTA",
         help="Carpeta de una sesión de Codex. Puedes indicar hasta dos perfiles.",
     )
-    for action in (run, send, review, panel, focus_panel, sub.add_parser("estado", help="Consulta el historial y el estado de los PR.")):
+    for action in (run, send, review, prepare, panel, focus_panel, sub.add_parser("estado", help="Consulta el historial y el estado de los PR.")):
         action.add_argument("--repo", type=Path, default=Path.cwd(), help="Checkout de Open Math Agents con Lean preparado.")
     for action in (listing, run, send):
         action.add_argument("--max-dificultad", dest="max_difficulty", type=int, default=60,
                             choices=range(1, CEILING + 1), metavar=f"1–{CEILING}")
+    prepare.add_argument("--max-dificultad", dest="max_difficulty", type=int, default=CEILING,
+                         choices=range(1, CEILING + 1), metavar=f"1–{CEILING}")
     args = parser.parse_args()
+    if args.action == "preparar-lote":
+        args.pr_manual = not args.enviar
     if args.action == "listar" and args.cantidad < 1:
         parser.error("--cantidad debe ser positiva.")
     if args.action in ("panel", "panel-enfoque") and not 1 <= args.port <= 65535:
@@ -3686,7 +3834,14 @@ def main():
     root = args.repo.resolve()
     folder = root / ".oma" / "lefttosolve-bot"
     if args.action == "ver-lote":
-        show_batch(root, folder)
+        review = folder / "revision-lote"
+        if (review / "pending-batch.json").is_file():
+            show_batch(review / "git", review)
+        else:
+            show_batch(root, folder)
+        return
+    if args.action == "preparar-lote":
+        prepare_live_batch(args, site, root, folder)
         return
     if args.action in ("panel", "panel-enfoque"):
         if not root.is_dir():
