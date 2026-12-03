@@ -47,6 +47,8 @@ PUBLICATION_RETRY_DELAY = 60
 MAX_PUBLICATION_RETRIES = 2
 BATCH_SIZE = 20
 BATCH_WAIT = 15 * 60
+BATCH_PR_WORKERS = 4
+BATCH_PR_CHECK_SECONDS = 75
 BATCH_REVIEW = object()
 OWN_PR_CACHE_SECONDS = 60
 CONSULTATION_SECONDS = 90
@@ -697,9 +699,9 @@ def github_pr_metadata(number, fields, *, stop):
     return pr
 
 
-def own_pr_state(number, *, stop):
+def own_pr_state(number, *, stop, quick=False):
     try:
-        detail = gh_json(f"repos/{UPSTREAM}/pulls/{number}", stop=stop)
+        detail = gh_json(f"repos/{UPSTREAM}/pulls/{number}", stop=stop, quick=quick)
     except GitHubDiffUnavailable:
         pr = github_pr_metadata(number, "state baseRefName", stop=stop)
         if pr.get("state") in ("OPEN", "CLOSED", "MERGED") and isinstance(pr.get("baseRefName"), str):
@@ -726,45 +728,59 @@ def pr_diff_proof_paths(number, *, stop=None):
     return set(GITHUB_PROOF_DIFF.findall(result.stdout)) if result.returncode == 0 else set()
 
 
-def find_pending_proofs(problem_ids, *, stop=None, quick=False, directory="proofs", worktree=None, inspect=None):
+def find_pending_proofs(
+    problem_ids, *, stop=None, quick=False, directory="proofs", worktree=None, inspect=None,
+    unavailable=None, deadline=None,
+):
     if not problem_ids:
         return {}
+    options = dict(
+        stop=stop, quick=quick, directory=directory, worktree=worktree, inspect=inspect,
+        unavailable=unavailable, deadline=deadline,
+    )
     quoted = [f'"{problem_id}"' for problem_id in problem_ids]
     titles = " OR ".join(quoted)
     if len(quoted) > 1 and len(titles) > 185:
         midpoint = len(quoted) // 2
-        options = dict(stop=stop, quick=quick, directory=directory, worktree=worktree, inspect=inspect)
         return find_pending_proofs(problem_ids[:midpoint], **options) | find_pending_proofs(problem_ids[midpoint:], **options)
     selector = titles if len(quoted) == 1 else f"({titles})"
-    search = gh_json(
-        "search/issues", "--method", "GET", "-F", "per_page=100",
-        "-F", "advanced_search=true", "-f",
-        f"q=repo:{UPSTREAM} is:pr is:open base:main in:title,body {selector}", stop=stop, quick=quick,
-    )
-    if (
-        not isinstance(search, dict) or not isinstance(search.get("items"), list)
-        or type(search.get("incomplete_results")) is not bool or type(search.get("total_count")) is not int
-    ):
-        raise GitHubUnavailable("GitHub devolvió una búsqueda de PR incompleta.")
+    try:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise GitHubUnavailable("Se agotó el tiempo de búsqueda de PR para este lote.")
+        search = gh_json(
+            "search/issues", "--method", "GET", "-F", "per_page=100",
+            "-F", "advanced_search=true", "-f",
+            f"q=repo:{UPSTREAM} is:pr is:open base:main in:title,body {selector}", stop=stop, quick=quick,
+        )
+        if (
+            not isinstance(search, dict) or not isinstance(search.get("items"), list)
+            or type(search.get("incomplete_results")) is not bool or type(search.get("total_count")) is not int
+        ):
+            raise GitHubUnavailable("GitHub devolvió una búsqueda de PR incompleta.")
+        if any(
+            not isinstance(item, dict) or not isinstance(item.get("title"), str) or type(item.get("number")) is not int
+            for item in search["items"]
+        ):
+            raise GitHubUnavailable("GitHub devolvió un resultado de búsqueda de PR incompleto.")
+        if len(problem_ids) == 1 and (search["incomplete_results"] or search["total_count"] > len(search["items"])):
+            raise GitHubUnavailable("GitHub no pudo confirmar los PR de este objetivo.")
+    except BotError as error:
+        if unavailable is None:
+            raise
+        unavailable({f"{directory}/{problem_id}.lean" for problem_id in problem_ids}, error)
+        return {}
     items = search["items"]
     if search["incomplete_results"] or search["total_count"] > len(items):
-        if len(problem_ids) == 1:
-            raise GitHubUnavailable("GitHub no pudo confirmar los PR de este objetivo.")
         found = {}
         for problem_id in problem_ids:
-            found.update(find_pending_proofs(
-                [problem_id], stop=stop, quick=quick, directory=directory, worktree=worktree, inspect=inspect,
-            ))
+            found.update(find_pending_proofs([problem_id], **options))
         return found
     remaining = {f"{directory}/{problem_id}.lean": problem_id for problem_id in problem_ids}
     found = {}
-    for item in items:
-        if not isinstance(item, dict) or not isinstance(item.get("title"), str) or type(item.get("number")) is not int:
-            raise GitHubUnavailable("GitHub devolvió un resultado de búsqueda de PR incompleto.")
     if quick:
         items = sorted(items, key=lambda item: item["title"].strip() not in problem_ids)
     for index, item in enumerate(items):
-        if quick and index == 3:
+        if quick and inspect is None and index == 3:
             raise GitHubUnavailable("Quedan candidatos de PR por confirmar en la comprobación de publicación.")
         if item.get("state") == "closed":
             continue
@@ -796,11 +812,11 @@ def pending(problem_id, *, stop=None, quick=False):
     return find_pending_proofs([problem_id], stop=stop, quick=quick).get(problem_id)
 
 
-def own_open_pr_entries(owner, *, stop):
+def own_open_pr_entries(owner, *, stop, quick=False):
     for page in range(1, 11):
         search = gh_json(
             "search/issues", "--method", "GET", "-F", "per_page=100", "-F", f"page={page}",
-            "-f", f"q=repo:{UPSTREAM} is:pr is:open base:main author:{owner}", stop=stop,
+            "-f", f"q=repo:{UPSTREAM} is:pr is:open base:main author:{owner}", stop=stop, quick=quick,
         )
         if (
             not isinstance(search, dict) or search.get("incomplete_results") is not False
@@ -1407,7 +1423,7 @@ def focus_diagnostic(run, problem_id, message):
         say(f"{problem_id} · {message}")
 
 
-def public_assignment(run, item, *, stop=None, retry_unavailable=False):
+def public_assignment(run, item, *, stop=None, retry_unavailable=False, quick=False):
     stop = run.stop if stop is None else stop
     problem_id = item["id"]
     run.activity.phase(problem_id, "Consultando el objetivo público")
@@ -1422,7 +1438,7 @@ def public_assignment(run, item, *, stop=None, retry_unavailable=False):
     try:
         status, detail = run.site.json(
             f"/api/problems/{quote(problem_id, safe='')}", stop=stop,
-            quick=focused or getattr(run.args, "dejar_notas", False), **query,
+            quick=quick or focused or getattr(run.args, "dejar_notas", False), **query,
         )
     except SiteUnavailable as error:
         if retry_unavailable:
@@ -1776,7 +1792,8 @@ def batch_branch_ready(root, batch, *, stop):
 
 def send_batch(run, batch, *, recheck):
     root, stop = run.publication_root or run.root, run.stop
-    if url := batch_pr_on_head(root, batch, stop=stop):
+    run.activity.publication_phase("Comprobando si el lote ya tiene un PR")
+    if url := batch_pr_on_head(root, batch, stop=stop, quick=True):
         return url
     owner = batch["head"].partition(":")[0]
     if not run.user:
@@ -1785,20 +1802,24 @@ def send_batch(run, batch, *, recheck):
         raise BotError(f"El lote pendiente está asociado a la cuenta de GitHub {owner}.")
     if recheck:
         # Si el PR no llegó a crearse, no publiques una revisión preparada antes de una caída.
+        run.activity.publication_phase("Actualizando main para revisar el lote")
         git(root, "fetch", "--depth=1", "--no-tags", UPSTREAM_GIT, "refs/heads/main", timeout=180, stop=stop)
         changed = git(root, "diff", "--name-only", batch["base"], "FETCH_HEAD", "--", *batch["dependencies"], stop=stop)
         paths = {file["path"] for file in batch["files"].values()}
         paths.update(f"proofs/{problem_id}.lean" for problem_id in batch["files"])
         if changed.stdout or any(batch_pending_prs(run, paths)):
             return None
+    run.activity.publication_phase("Comprobando la rama de envío en GitHub")
     if not batch_branch_ready(root, batch, stop=stop):
         fork, ref = batch_fork_ref(batch)
+        run.activity.publication_phase("Subiendo la rama del lote a GitHub")
         git(
             root, "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
             "push", fork, f"{batch['commit']}:{ref}", timeout=120, stop=stop,
         )
     if getattr(run.args, "pr_manual", False):
         return BATCH_REVIEW
+    run.activity.publication_phase("Abriendo el PR del lote en GitHub")
     result = command([
         "gh", "pr", "create", "--repo", UPSTREAM, "--base", "main", "--head", batch["head"],
         "--title", batch["title"], "--body", batch["body"],
@@ -1806,12 +1827,12 @@ def send_batch(run, batch, *, recheck):
     url = result.stdout.strip()
     if result.returncode == 0 and re.fullmatch(rf"https://github\.com/{re.escape(UPSTREAM)}/pull/[1-9][0-9]*", url):
         return url
-    if url := batch_pr_on_head(root, batch, stop=stop):
+    if url := batch_pr_on_head(root, batch, stop=stop, quick=True):
         return url
     raise GitHubUnavailable(f"GitHub no confirmó el PR del lote. {short_message(result.stderr or result.stdout)}")
 
 
-def possible_pr_paths(number, paths, *, stop, worktree=None):
+def possible_pr_paths(number, paths, *, stop, worktree=None, deadline=None):
     if not paths:
         return set()
     fields = "state baseRefName headRefOid"
@@ -1837,6 +1858,8 @@ def possible_pr_paths(number, paths, *, stop, worktree=None):
     metadata_keys = fields.split()
     ordered = iter(sorted(paths))
     while group := list(islice(ordered, 12)):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         candidates = {f"file{index}": path for index, path in enumerate(group)}
         objects = " ".join(
             f"{alias}:object(expression:{json.dumps(f'{revision}:{path}')}) {{ oid }}"
@@ -1860,7 +1883,9 @@ def possible_pr_paths(number, paths, *, stop, worktree=None):
 def batch_pending_prs(run, paths):
     # La lista del sitio incluye lotes cuyos títulos y descripciones pueden omitir el ID.
     stop = run.stop
+    deadline = time.monotonic() + BATCH_PR_CHECK_SECONDS
     found = {}
+    run.activity.publication_phase("Consultando PR pendientes en Left to Solve")
     try:
         status, index = run.site.json(
             "/api/pending", view="earliest", paths=",".join(sorted(paths)), by=run.user["login"], quick=True, stop=stop,
@@ -1874,57 +1899,93 @@ def batch_pending_prs(run, paths):
                 and data["pr"] > 0 and isinstance(data.get("by"), str)
             ):
                 found[path] = OpenProofPR(data["pr"], data["by"])
-    checked, unclear = {}, {}
+    checked, unclear, deferred = {}, {}, {}
+
+    def probe(number, candidates):
+        if time.monotonic() >= deadline:
+            return None, candidates
+        try:
+            return pr_proof_paths(number, stop=stop, quick=True), set()
+        except BotError:
+            if time.monotonic() < deadline:
+                with suppress(BotError):
+                    return None, possible_pr_paths(
+                        number, candidates, stop=stop, worktree=run.root, deadline=deadline,
+                    )
+        return None, candidates
 
     def inspect(number):
         if number not in checked:
-            try:
-                checked[number] = pr_proof_paths(number, stop=stop, quick=True)
-            except BotError:
-                checked[number] = None
-                try:
-                    unclear[number] = possible_pr_paths(number, paths - found.keys(), stop=stop, worktree=run.root)
-                except BotError:
-                    unclear[number] = paths - found.keys()
+            checked[number], unclear[number] = probe(number, paths - found.keys())
         return checked[number] or set()
 
+    def defer_search(candidates, error):
+        reason = short_message(error)
+        say(f"GitHub · {len(candidates)} archivo(s) con búsqueda aplazada. {reason}")
+        deferred.update((path, reason) for path in candidates)
+
+    run.activity.publication_phase("Buscando PR por objetivo en GitHub")
     for directory in ("proofs", "reductions"):
-        ids = [Path(path).stem for path in paths if path not in found and path.startswith(f"{directory}/")]
+        ids = sorted(Path(path).stem for path in paths if path not in found and path.startswith(f"{directory}/"))
         found.update({
             f"{directory}/{problem_id}.lean": pr
-            for problem_id, pr in find_pending_proofs(ids, stop=stop, directory=directory, inspect=inspect).items()
+            for problem_id, pr in find_pending_proofs(
+                ids, stop=stop, quick=True, directory=directory, inspect=inspect, unavailable=defer_search, deadline=deadline,
+            ).items()
         })
-    if paths - found.keys():
-        active = {}
+    remaining = paths - found.keys() - deferred.keys()
+    if remaining:
+        run.activity.publication_phase("Consultando tus PR abiertos en GitHub")
         owner = run.user["login"]
-        for item in own_open_pr_entries(owner, stop=stop):
-            if not (paths - found.keys()):
-                break
+        try:
+            if time.monotonic() >= deadline:
+                raise GitHubUnavailable("Se agotó el tiempo de comprobación de PR abiertos.")
+            own_entries = list(own_open_pr_entries(owner, stop=stop, quick=True))
+        except BotError as error:
+            defer_search(remaining, error)
+            own_entries = None
+    else:
+        own_entries = None
+    if own_entries is not None:
+        active, to_check = {}, set()
+        for item in own_entries:
             number, updated = item["number"], item.get("updated_at")
             cache = run.own_pr_files.get(number)
             if updated and cache and cache[0] == updated:
-                changed = cache[1]
                 active[number] = cache
+                checked[number] = cache[1]
                 unclear.pop(number, None)
-            else:
-                changed = inspect(number)
-                if updated and checked[number] is not None:
-                    active[number] = (updated, changed)
-            overlapping = (paths - found.keys()) & changed
+            elif number not in checked:
+                to_check.add(number)
+        if to_check:
+            run.activity.publication_phase(f"Revisando tus PR de GitHub · 0/{len(to_check)}")
+            with ThreadPoolExecutor(max_workers=BATCH_PR_WORKERS, thread_name_prefix="lefttosolve-pr") as pool:
+                probes = {pool.submit(probe, number, remaining): number for number in sorted(to_check)}
+                for completed, future in enumerate(as_completed(probes), 1):
+                    number = probes[future]
+                    checked[number], unclear[number] = future.result()
+                    run.activity.publication_phase(f"Revisando tus PR de GitHub · {completed}/{len(to_check)}")
+        for item in own_entries:
+            number, updated = item["number"], item.get("updated_at")
+            changed = checked[number]
+            if updated and changed is not None:
+                active[number] = (updated, changed)
+            overlapping = (paths - found.keys()) & (changed or set())
             if overlapping:
                 try:
-                    if own_pr_state(number, stop=stop):
+                    if time.monotonic() >= deadline:
+                        raise GitHubUnavailable("Se agotó el tiempo de comprobación de PR abiertos.")
+                    if own_pr_state(number, stop=stop, quick=True):
                         found.update((path, OpenProofPR(number, owner)) for path in overlapping)
                 except BotError:
                     unclear[number] = overlapping
         run.own_pr_files = active
-    deferred = {}
     for number, uncertain in unclear.items():
         uncertain = uncertain - found.keys()
         if uncertain:
             say(f"GitHub · PR #{number} sin confirmar. {len(uncertain)} archivo(s) quedan pendientes de esa comprobación.")
             deferred.update((path, number) for path in uncertain)
-    return found, deferred
+    return found, {path: reason for path, reason in deferred.items() if path not in found}
 
 
 def batch_targets(run, jobs):
@@ -1960,15 +2021,18 @@ def batch_targets(run, jobs):
             mark_open_proof(run, entry, previous_pr)
         elif path != target and (competing := waiting.get(target)):
             entry.update(pending_pr=competing.url, reason="Ya hay un PR de prueba para este objetivo.")
-        elif (number := deferred.get(path) or deferred.get(target)) is not None:
-            entry["reason"] = f"Envío aplazado hasta confirmar si el PR #{number} incluye este archivo."
+        elif (issue := deferred.get(path) or deferred.get(target)) is not None:
+            entry["reason"] = (
+                f"Envío aplazado hasta confirmar si el PR #{issue} incluye este archivo."
+                if isinstance(issue, int) else f"Envío aplazado. {issue}"
+            )
             run.record(entry)
             retry.append(job)
             continue
         else:
             entry.pop("pending_pr", None)
             try:
-                current = public_assignment(run, item, retry_unavailable=True)
+                current = public_assignment(run, item, retry_unavailable=True, quick=True)
                 if current is None:
                     entry["reason"] = "El objetivo dejó de estar disponible."
                 elif publication_signature(run, item, current) != signature:
@@ -1995,8 +2059,10 @@ def stage_batch(run, files, manifest):
     if not files:
         return set()
     root, stop = run.publication_root or run.root, run.stop
+    run.activity.publication_phase("Consultando main de GitHub para el lote")
     git(root, "fetch", "--depth=1", "--no-tags", UPSTREAM_GIT, "refs/heads/main", timeout=180, stop=stop)
     base = git(root, "rev-parse", "FETCH_HEAD", stop=stop).stdout.strip()
+    run.activity.publication_phase("Preparando el commit del lote")
     check_paths = set(files)
     for entry, _, _ in files.values():
         check_paths.add(f"proofs/{entry['id']}.lean")
@@ -2098,6 +2164,10 @@ def show_batch(root, folder):
         batch = json.loads(manifest.read_text(encoding="utf-8"))
     except FileNotFoundError:
         say("Todavía no hay un lote preparado para abrir en GitHub.")
+        journal = read_batch_journal(folder / "state.json")
+        pending = sum(entry.get("status") == "verificado" and isinstance(entry.get("dispatch"), dict) for entry in journal.values())
+        if pending:
+            say(f"Archivos verificados en cola: {pending}.")
         return
     with suppress(GitHubUnavailable):
         if url := batch_pr_on_head(root, batch, stop=None, quick=True):
@@ -2350,7 +2420,7 @@ class Publisher:
                 with ExitStack() as activity:
                     for item, entry, _, _ in jobs:
                         activity.enter_context(run.activity.track(item, entry["account"], publishing=True))
-                        run.activity.phase(item["id"], "Preparando el lote para GitHub")
+                    run.activity.publication_phase("Comprobando archivos verificados del lote")
                     files, retry = batch_targets(run, jobs)
                     deferred = stage_batch(run, files, self.manifest)
                     if self.manifest.is_file():
@@ -2362,7 +2432,17 @@ class Publisher:
             except RunStopped:
                 return
             except (BotError, OSError, ValueError) as error:
-                say(f"Lote pendiente · {short_message(error)}. Reintento en {PUBLICATION_RETRY_DELAY} s.")
+                reason = f"Lote pendiente · {short_message(error)}."
+                entries = []
+                for item, _, _, digest in jobs:
+                    entry = run.previous(item["id"])
+                    if entry.get("dispatch", {}).get("digest") == digest:
+                        entry["reason"] = reason
+                        entries.append(entry)
+                say(f"{reason} Reintento en {PUBLICATION_RETRY_DELAY} s.")
+                if entries:
+                    with suppress(OSError):
+                        run.record_many(entries)
                 if run.stop.wait(PUBLICATION_RETRY_DELAY):
                     return
 

@@ -84,6 +84,15 @@ class Activity:
                         del timeline[:-24]
                 self.save()
 
+    def publication_phase(self, phase):
+        with self.lock:
+            publishing = [item for item in self.data.get("active", {}).values() if item.get("publishing")]
+            if publishing:
+                now = time.time()
+                for item in publishing:
+                    item.update(phase=phase, phase_time=now)
+                self.save()
+
     def focus_update(self, **changes):
         with self.lock:
             focus = self.data.get("focus")
