@@ -1913,28 +1913,36 @@ def local_pr_paths(root, revision, paths, *, stop):
 
 
 def fetch_pr_scopes(cache, fork, revisions, paths, *, stop, deadline):
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        return {}
-    references = [f"+{revision}:refs/heads/pr-{number}" for number, revision in sorted(revisions.items())]
     try:
         if not (cache / "HEAD").is_file():
             cache.mkdir(parents=True, exist_ok=True)
             git(cache, "init", "--bare", "--quiet", stop=stop)
-        git(
-            cache, "fetch", "--quiet", "--no-tags", "--depth=1", "--filter=blob:none",
-            f"https://github.com/{fork}.git", *references, timeout=min(30, remaining), stop=stop,
-        )
     except (BotError, OSError) as error:
-        say(f"GitHub · lectura de {len(revisions)} PR del fork aplazada. {short_message(error)}")
+        say(f"GitHub · no se pudo preparar la lectura del fork. {short_message(error)}")
+        return {}
+    pending = deque([sorted(revisions.items())])
+    while pending and (remaining := deadline - time.monotonic()) > 0:
+        group = pending.popleft()
+        references = [f"+{revision}:refs/heads/pr-{number}" for number, revision in group]
+        try:
+            git(
+                cache, "fetch", "--quiet", "--no-tags", "--depth=1", "--filter=blob:none",
+                f"https://github.com/{fork}.git", *references, timeout=min(30, remaining), stop=stop,
+            )
+        except CommandTimeout as error:
+            if len(references) > 1:
+                midpoint = len(group) // 2
+                pending.extend((group[:midpoint], group[midpoint:]))
+            else:
+                say(f"GitHub · lectura del PR #{group[0][0]} aplazada. {short_message(error)}")
+        except BotError as error:
+            say(f"GitHub · lectura de {len(group)} PR del fork aplazada. {short_message(error)}")
+            break
     scopes = {}
-    if (cache / "HEAD").is_file():
-        for number, revision in revisions.items():
-            if time.monotonic() >= deadline:
-                break
-            matches = local_pr_paths(cache, revision, paths, stop=stop)
-            if matches is not None:
-                scopes[number] = matches
+    for number, revision in revisions.items():
+        matches = local_pr_paths(cache, revision, paths, stop=stop)
+        if matches is not None:
+            scopes[number] = matches
     return scopes
 
 
