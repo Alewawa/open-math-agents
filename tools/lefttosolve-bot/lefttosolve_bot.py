@@ -1398,9 +1398,10 @@ def take_problem(run, item, *, wait_for_capacity=True, stop=None):
                 run.desk_changed.wait(min(1, remaining))
                 continue
             run.activity.phase(problem_id, "Reservando en Left to Solve")
+            batch = {"batch": 1} if getattr(run.args, "enviar_api", False) else {}
             status, assigned = run.site.json(
                 "/api/desk/next", handle=run.user["login"], agent="codex", kind=item["kind"],
-                problem=problem_id, exact=1, event=0, stop=stop,
+                problem=problem_id, exact=1, event=0, stop=stop, **batch,
             )
             run.desk_pause = pause = reservation_pause(status, assigned)
             if pause is None:
@@ -2730,7 +2731,8 @@ def submit_site_batch(run, files, key):
     return sent, len(entries) - sent
 
 
-def send_saved_to_site(run):
+@contextmanager
+def site_review_lock(run):
     review = run.folder / "revision-lote"
     review.mkdir(exist_ok=True)
     with (review / "lock").open("a", encoding="utf-8") as lock:
@@ -2738,26 +2740,45 @@ def send_saved_to_site(run):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise BotError("Ya hay otro envío en curso para este checkout.") from error
-        blocked = set(read_batch_journal(run.folder / "pending-batch.json").get("files", {}))
-        blocked.update(read_batch_journal(review / "pending-batch.json").get("files", {}))
+        yield review
+
+
+def reserved_pr_files(run, review):
+    return set(read_batch_journal(run.folder / "pending-batch.json").get("files", {})) | set(
+        read_batch_journal(review / "pending-batch.json").get("files", {})
+    )
+
+
+def site_signing_key(run):
+    key = run.args.clave_ssh.expanduser().resolve()
+    if not key.is_file():
+        raise BotError(f"No existe la clave SSH {key}. Usa --clave-ssh con una clave registrada en tu cuenta de GitHub.")
+    verify_site_ssh_key(run, key)
+    return key
+
+
+def site_submission_index(run):
+    status, info = run.site.json("/api/submit", stop=run.stop)
+    if status != 200 or info.get("enabled") is not True or info.get("mode") != "live":
+        raise SiteUnavailable("Left to Solve no tiene habilitado el envío directo en modo activo.")
+    status, index = run.site.json("/api/pending", handle=run.user["login"], stop=run.stop)
+    if status != 200 or not isinstance(index.get("submissions"), list):
+        raise SiteUnavailable("Left to Solve no confirmó tu historial reciente de PR.")
+    return {item["id"] for item in index["submissions"] if isinstance(item, dict)
+            and isinstance(item.get("id"), str) and item.get("state") in ("sent", "verdict", "accepted")}
+
+
+def send_saved_to_site(run):
+    with site_review_lock(run) as review:
+        blocked = reserved_pr_files(run, review)
         sent = read_batch_journal(review / "state.json")
         verified = [job for job in verified_batch_jobs(run) if sent.get(job[0]["id"], {}).get("sent_digest") != job[3]]
         pending = [job for job in verified if job[0]["id"] not in blocked]
         if not pending:
             say("No hay archivos verificados pendientes fuera de un lote de GitHub ya preparado.")
             return
-        key = run.args.clave_ssh.expanduser().resolve()
-        if not key.is_file():
-            raise BotError(f"No existe la clave SSH {key}. Usa --clave-ssh con una clave registrada en tu cuenta de GitHub.")
-        verify_site_ssh_key(run, key)
-        status, info = run.site.json("/api/submit", stop=run.stop)
-        if status != 200 or info.get("enabled") is not True or info.get("mode") != "live":
-            raise SiteUnavailable("Left to Solve no tiene habilitado el envío directo en modo activo.")
-        status, index = run.site.json("/api/pending", handle=run.user["login"], stop=run.stop)
-        if status != 200 or not isinstance(index.get("submissions"), list):
-            raise SiteUnavailable("Left to Solve no confirmó tu historial reciente de PR.")
-        own = {item["id"] for item in index["submissions"] if isinstance(item, dict)
-               and isinstance(item.get("id"), str) and item.get("state") in ("sent", "verdict", "accepted")}
+        key = site_signing_key(run)
+        own = site_submission_index(run)
         total = len(pending)
         received = already_on_main = batches = 0
         while pending:
@@ -2792,13 +2813,17 @@ class Publisher:
         self.closed = False
         self.durable = getattr(run.args, "cola_envios", False)
         self.batched = getattr(run.args, "envio_por_lotes", False)
+        self.direct = getattr(run.args, "enviar_api", False)
         self.manifest = run.folder / "pending-batch.json"
 
     def __enter__(self):
         if self.durable:
             self.restore()
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lefttosolve-publisher")
-        self.worker = self.executor.submit(self.work_batches if self.batched else self.work)
+        if self.direct:
+            self.worker = self.executor.submit(self.work_site_batches)
+        else:
+            self.worker = self.executor.submit(self.work_batches if self.batched else self.work)
         return self
 
     def restore(self):
@@ -2842,6 +2867,8 @@ class Publisher:
                 first = self.jobs[0]
                 now = time.monotonic()
                 delay = first[0] - now
+                if self.direct and self.closed and delay > 0:
+                    return []
                 if delay <= 0:
                     model = first[3][1].get("model")
                     ready = sorted(job for job in self.jobs if job[0] <= now and job[3][1].get("model") == model)
@@ -2853,6 +2880,51 @@ class Publisher:
                     delay += BATCH_WAIT
                 self.changed.wait(delay)
         return []
+
+    def site_job_pending(self, job):
+        item, _, _, digest = job
+        entry = self.run.previous(item["id"])
+        return entry.get("status") == "verificado" and entry.get("dispatch", {}).get("digest") == digest
+
+    def work_site_batches(self):
+        run = self.run
+        key = None
+        while jobs := self.next_batch():
+            retry_delay = BATCH_WAIT
+            pause = False
+            try:
+                with site_review_lock(run) as review, ExitStack() as activity:
+                    blocked = reserved_pr_files(run, review)
+                    sent = read_batch_journal(review / "state.json")
+                    jobs = [job for job in jobs if job[0]["id"] not in blocked and self.site_job_pending(job)
+                            and sent.get(job[0]["id"], {}).get("sent_digest") != job[3]]
+                    if not jobs:
+                        continue
+                    for item, entry, _, _ in jobs:
+                        activity.enter_context(run.activity.track(item, entry.get("account", 1), publishing=True))
+                    run.activity.publication_phase("Comprobando el lote para la API directa")
+                    if key is None:
+                        key = site_signing_key(run)
+                    own = site_submission_index(run)
+                    files, pause = site_batch_files(run, jobs, own)
+                    if files:
+                        run.activity.publication_phase("Enviando por la API de Left to Solve")
+                        submit_site_batch(run, files, key)
+                    if pause:
+                        say("GitHub limitó las consultas de main. Los archivos pendientes siguen guardados.")
+            except RunStopped:
+                return
+            except (BotError, OSError, ValueError) as error:
+                say(f"Envío directo aplazado · {short_message(error)}")
+                retry_delay = PUBLICATION_RETRY_DELAY
+                pause = True
+            if not self.closed and not run.stop.is_set():
+                for job in jobs:
+                    if self.site_job_pending(job):
+                        self.submit(*job, when=time.monotonic() + retry_delay, retries=1)
+                if pause:
+                    with self.changed:
+                        self.changed.wait_for(lambda: self.closed or run.stop.is_set(), timeout=PUBLICATION_RETRY_DELAY)
 
     def work_batches(self):
         run = self.run
@@ -3444,14 +3516,13 @@ def attempt(run, item, profile, *, stop=None, team_profiles=None):
                 progress.reason = "other"
                 if stop.is_set():
                     raise RunStopped
-                if args.create_pr:
-                    if late_reservation and run.publisher is not None and not focused:
-                        run.publisher.submit(item, entry.copy(), submit_signature, digest)
-                    else:
-                        submit_verified(
-                            run, item, entry, proof, temporary, submit_signature,
-                            lease=None if late_reservation else progress, stop=stop,
-                        )
+                if run.publisher is not None and not focused:
+                    run.publisher.submit(item, entry.copy(), submit_signature, digest)
+                elif args.create_pr:
+                    submit_verified(
+                        run, item, entry, proof, temporary, submit_signature,
+                        lease=None if late_reservation else progress, stop=stop,
+                    )
                 return True
         if entry.get("draft"):
             reason += " Borrador guardado para reintentar la única meta pendiente."
@@ -4140,6 +4211,7 @@ def run_workers(run):
     exhausted = False
     attempted = 0
     late_reservation = getattr(run.args, "reservar_al_verificar", False)
+    direct = getattr(run.args, "enviar_api", False)
     send_only = getattr(run.args, "action", None) == "enviar-pendientes"
     if send_only:
         say("Buscando pruebas verificadas pendientes de envío en el historial local.")
@@ -4147,7 +4219,9 @@ def run_workers(run):
         say(f"Capacidad: {run.args.parallel} problema(s) por cuenta · {capacity} en total.")
         if getattr(run.args, "dejar_notas", False):
             say("Reserva inicial en Left to Solve y notas al devolver objetivos sin prueba.")
-    if late_reservation and not send_only:
+    if direct:
+        say(f"Envío directo a Left to Solve · hasta {BATCH_SIZE} archivos por lote · espera de hasta {BATCH_WAIT // 60} min para agrupar.")
+    elif late_reservation and not send_only:
         batched = getattr(run.args, "envio_por_lotes", False)
         say("Verificación local antes de preparar el lote." if batched else "Verificación local antes de reservar.")
         if run.args.create_pr:
@@ -4157,7 +4231,7 @@ def run_workers(run):
     if run.args.modo_rapido:
         say("Modo rápido solicitado para las sesiones de Codex.")
     with ExitStack() as stack:
-        if late_reservation and run.args.create_pr:
+        if direct or (late_reservation and run.args.create_pr):
             run.publisher = stack.enter_context(Publisher(run))
         finder = stack.enter_context(ThreadPoolExecutor(max_workers=1))
         pool = stack.enter_context(ThreadPoolExecutor(max_workers=capacity))
@@ -4219,9 +4293,10 @@ def options():
     run = sub.add_parser("ejecutar", help="Intenta, verifica y publica pruebas de Lean.")
     send = sub.add_parser("enviar-pendientes", help="Revisa y publica únicamente pruebas verificadas del historial.")
     direct = sub.add_parser("enviar-al-sitio", help="Envía un lote verificado por la API de Left to Solve.")
-    direct.add_argument("--cuenta", required=True, help="Usuario de GitHub registrado en Left to Solve.")
-    direct.add_argument("--clave-ssh", type=Path, default=Path("~/.ssh/id_ed25519"),
-                        help="Ruta de una clave SSH registrada en esa cuenta.")
+    for action in (run, direct):
+        action.add_argument("--cuenta", required=action is direct, help="Usuario de GitHub registrado en Left to Solve.")
+        action.add_argument("--clave-ssh", type=Path, default=Path("~/.ssh/id_ed25519"),
+                            help="Ruta de una clave SSH registrada en esa cuenta.")
     direct.add_argument("--todos", action="store_true", help="Revisa toda la cola y envía los lotes listos en esta ejecución.")
     review = sub.add_parser("ver-lote", help="Muestra el enlace de GitHub si la rama del lote ya está subida.")
     prepare = sub.add_parser("preparar-lote", help="Agrupa archivos verificados para revisión o envío manual.")
@@ -4253,6 +4328,7 @@ def options():
     )
     publication = run.add_mutually_exclusive_group()
     publication.add_argument("--create-pr", action="store_true", help="Publica automáticamente cada prueba verificada.")
+    publication.add_argument("--enviar-api", action="store_true", help="Envía lotes verificados por la API directa de Left to Solve.")
     for action in (publication, send):
         action.add_argument("--pr-manual", action="store_true", help="Sube la rama del lote para que abras el PR en GitHub.")
     run.add_argument(
@@ -4310,8 +4386,9 @@ def options():
     direct.add_argument("--max-dificultad", dest="max_difficulty", type=int, default=CEILING,
                         choices=range(1, CEILING + 1), metavar=f"1–{CEILING}")
     args = parser.parse_args()
-    if args.action == "enviar-al-sitio" and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}", args.cuenta):
-        parser.error("Indica un usuario válido de GitHub con --cuenta.")
+    if args.action == "enviar-al-sitio" or getattr(args, "enviar_api", False):
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}", args.cuenta or ""):
+            parser.error("Indica un usuario válido de GitHub con --cuenta.")
     if args.action == "preparar-lote":
         args.pr_manual = not args.enviar
     if args.action == "listar" and args.cantidad < 1:
@@ -4326,14 +4403,17 @@ def options():
     ):
         parser.error("Revisa el nombre del modelo y los límites de ejecución.")
     if args.action == "ejecutar":
+        if args.enviar_api:
+            args.cola_envios = True
         if args.pr_manual:
             if not args.cola_envios:
                 parser.error("--pr-manual requiere --cola-envios.")
             args.create_pr = True
         if args.cola_envios:
-            if not args.create_pr or args.enfoque:
-                parser.error("--cola-envios requiere el modo paralelo y --create-pr o --pr-manual.")
-            args.reservar_al_verificar = True
+            if not (args.create_pr or args.enviar_api) or args.enfoque:
+                parser.error("--cola-envios requiere el modo paralelo y --create-pr, --pr-manual o --enviar-api.")
+            if not (args.enviar_api and args.dejar_notas):
+                args.reservar_al_verificar = True
             args.envio_por_lotes = True
         if args.proponer_reducciones and not args.cola_envios:
             parser.error("--proponer-reducciones requiere --cola-envios.")
@@ -4426,7 +4506,11 @@ def main():
                     line += f" · {view.stdout.strip()} · {entry['url']}"
                 say(line)
             return
-        user = {} if args.reservar_al_verificar else github_account(create_pr=args.create_pr)
+        user = {}
+        if getattr(args, "enviar_api", False):
+            user = {"login": args.cuenta}
+        elif not args.reservar_al_verificar:
+            user = github_account(create_pr=args.create_pr)
         for account, profile in enumerate(args.codex_profiles, 1):
             if profile is not None:
                 status = command(

@@ -175,6 +175,19 @@ Las rondas completadas guardan sus notas, candidatos y diagnósticos de Lean en 
 
 ### Envío directo a Left to Solve
 
+Para seguir resolviendo y enviar por la API en segundo plano, inicia el bot con `--enviar-api`.
+
+```bash
+python3 tools/lefttosolve-bot/lefttosolve_bot.py ejecutar \
+  --repo ../oma-trabajo --modelo gpt-6.2-sol --razonamiento-alto \
+  --perfil-codex "$HOME/.codex-lts-1" --perfil-codex "$HOME/.codex-lts-2" \
+  --paralelo 5 --solo-pasos --max-dificultad 65 --minutos 45 --minutos-lean 0 \
+  --intentos 0 --proponer-reducciones --progreso \
+  --enviar-api --cuenta TU_USUARIO --clave-ssh ~/.ssh/id_ed25519.pub
+```
+
+El bot recupera la cola local al iniciar y agrupa los archivos nuevos al reunir 20 o al pasar 15 minutos. Los fallos del envío dejan los archivos guardados mientras los agentes siguen trabajando. Los archivos de un lote de GitHub ya preparado se conservan en ese lote. El modo directo trabaja localmente por defecto. Con `--dejar-notas` solicita una reserva inicial para compartir los hallazgos en el sitio.
+
 Si falla la creación de PR o la lectura de PR antiguos en GitHub, puedes enviar un lote verificado a la API de Left to Solve. Usa un checkout libre y una clave SSH pública registrada como clave de autenticación en la cuenta de GitHub. El comando comprueba que esa clave corresponda a la clave local antes de preparar el lote. Si la clave tiene contraseña, puedes cargarla en `ssh-agent` y pasar la ruta del archivo público `.pub` al comando.
 
 ```bash
