@@ -1849,11 +1849,9 @@ def possible_pr_paths(number, paths, *, stop, worktree=None, deadline=None):
         return set()
     # Si una ruta no existe en el commit del PR, este no puede añadirla ni modificarla.
     if worktree is not None:
-        with suppress(BotError, UnicodeError):
-            local = git(
-                worktree, "ls-tree", "-r", "-z", "--name-only", revision, "--", *sorted(paths), timeout=8, stop=stop,
-            )
-            return paths.intersection(local.stdout.split("\0"))
+        local = local_pr_paths(worktree, revision, paths, stop=stop)
+        if local is not None:
+            return local
     possible = set(paths)
     metadata_keys = fields.split()
     ordered = iter(sorted(paths))
@@ -1878,6 +1876,94 @@ def possible_pr_paths(number, paths, *, stop, worktree=None, deadline=None):
                 raise GitHubUnavailable(f"GitHub omitió rutas del PR #{number}.")
         possible.difference_update(path for alias, path in candidates.items() if data[alias] is None)
     return possible
+
+
+def live_pr_heads(numbers, *, stop, deadline):
+    heads = {}
+    owner, name = UPSTREAM.split("/")
+    requested = iter(sorted(numbers))
+    while (remaining := deadline - time.monotonic()) > 0 and (group := list(islice(requested, 12))):
+        fields = "number state baseRefName headRefOid headRepository { nameWithOwner }"
+        selections = " ".join(f"p{number}:pullRequest(number:{number}) {{ {fields} }}" for number in group)
+        query = f"query {{ repository(owner:{json.dumps(owner)},name:{json.dumps(name)}) {{ {selections} }} }}"
+        try:
+            reply = gh_json("graphql", "-f", f"query={query}", stop=stop, quick=True, timeout=min(12, remaining))
+        except BotError:
+            continue
+        data = reply.get("data") if isinstance(reply, dict) and not reply.get("errors") else None
+        repository = data.get("repository") if isinstance(data, dict) else None
+        if isinstance(repository, dict):
+            for number in group:
+                pr = repository.get(f"p{number}")
+                if isinstance(pr, dict) and pr.get("number") == number:
+                    heads[number] = pr
+    return heads
+
+
+def local_pr_paths(root, revision, paths, *, stop):
+    try:
+        result = git(
+            root, "ls-tree", "-r", "--name-only", "-z", revision, "--", *sorted(paths),
+            env=dict(os.environ, GIT_NO_LAZY_FETCH="1"), timeout=2, stop=stop,
+        )
+    except (BotError, UnicodeError):
+        return None
+    return paths.intersection(result.stdout.split("\0"))
+
+
+def own_pr_scopes(run, owner, numbers, paths, *, deadline):
+    """Acota las rutas posibles con los árboles de los commits de tus PR abiertos."""
+    stop = run.stop
+    fork = f"{owner}/open-math-agents"
+    heads = live_pr_heads(numbers, stop=stop, deadline=deadline)
+    scopes, missing, references = {}, {}, set()
+    cache = run.folder / "pr-objetos"
+    for number, pr in heads.items():
+        if time.monotonic() >= deadline:
+            break
+        if pr.get("state") in ("CLOSED", "MERGED") or (
+            pr.get("state") == "OPEN" and isinstance(pr.get("baseRefName"), str) and pr["baseRefName"] != "main"
+        ):
+            scopes[number] = set()
+            continue
+        revision = pr.get("headRefOid")
+        if (
+            pr.get("state") != "OPEN" or pr.get("baseRefName") != "main"
+            or not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision)
+        ):
+            continue
+        matches = local_pr_paths(run.root, revision, paths, stop=stop)
+        if matches is None and (cache / "HEAD").is_file():
+            matches = local_pr_paths(cache, revision, paths, stop=stop)
+        if matches is not None:
+            scopes[number] = matches
+            continue
+        repository = pr.get("headRepository")
+        name = repository.get("nameWithOwner") if isinstance(repository, dict) else None
+        if isinstance(name, str) and name.casefold() == fork.casefold():
+            references.add(f"+{revision}:refs/heads/pr-{number}")
+            missing[number] = revision
+    # Una sola lectura de Git para las ramas que falten. El repo temporal nunca modifica el checkout de Lean.
+    if missing and (remaining := deadline - time.monotonic()) > 0:
+        run.activity.publication_phase("Leyendo las ramas de tus PR en el fork")
+        try:
+            if not (cache / "HEAD").is_file():
+                cache.mkdir(exist_ok=True)
+                git(cache, "init", "--bare", "--quiet", stop=stop)
+            git(
+                cache, "fetch", "--quiet", "--no-tags", "--depth=1", "--filter=blob:none",
+                f"https://github.com/{fork}.git", *sorted(references), timeout=min(28, remaining), stop=stop,
+            )
+        except (BotError, OSError) as error:
+            say(f"GitHub · lectura del fork aplazada. {short_message(error)}")
+        if (cache / "HEAD").is_file():
+            for number, revision in missing.items():
+                if time.monotonic() >= deadline:
+                    break
+                matches = local_pr_paths(cache, revision, paths, stop=stop)
+                if matches is not None:
+                    scopes[number] = matches
+    return scopes
 
 
 def batch_pending_prs(run, paths):
@@ -1937,9 +2023,8 @@ def batch_pending_prs(run, paths):
     if remaining:
         run.activity.publication_phase("Consultando tus PR abiertos en GitHub")
         owner = run.user["login"]
+        deadline = time.monotonic() + BATCH_PR_CHECK_SECONDS
         try:
-            if time.monotonic() >= deadline:
-                raise GitHubUnavailable("Se agotó el tiempo de comprobación de PR abiertos.")
             own_entries = list(own_open_pr_entries(owner, stop=stop, quick=True))
         except BotError as error:
             defer_search(remaining, error)
@@ -1957,10 +2042,23 @@ def batch_pending_prs(run, paths):
                 unclear.pop(number, None)
             elif number not in checked:
                 to_check.add(number)
+        uncertain_own = {item["number"] for item in own_entries if checked.get(item["number"]) is None}
+        if uncertain_own:
+            run.activity.publication_phase("Comprobando los commits de tus PR")
+            scopes = own_pr_scopes(run, owner, uncertain_own, remaining, deadline=deadline)
+            for number, possible in scopes.items():
+                if number in unclear:
+                    unclear[number].intersection_update(possible)
+                if not possible:
+                    checked[number] = None
+                    unclear[number] = set()
+                    to_check.discard(number)
+        else:
+            scopes = {}
         if to_check:
             run.activity.publication_phase(f"Revisando tus PR de GitHub · 0/{len(to_check)}")
             with ThreadPoolExecutor(max_workers=BATCH_PR_WORKERS, thread_name_prefix="lefttosolve-pr") as pool:
-                probes = {pool.submit(probe, number, remaining): number for number in sorted(to_check)}
+                probes = {pool.submit(probe, number, scopes.get(number, remaining)): number for number in sorted(to_check)}
                 for completed, future in enumerate(as_completed(probes), 1):
                     number = probes[future]
                     checked[number], unclear[number] = future.result()
@@ -1980,11 +2078,16 @@ def batch_pending_prs(run, paths):
                 except BotError:
                     unclear[number] = overlapping
         run.own_pr_files = active
+    uncertain_paths = set()
+    uncertain_prs = 0
     for number, uncertain in unclear.items():
         uncertain = uncertain - found.keys()
         if uncertain:
-            say(f"GitHub · PR #{number} sin confirmar. {len(uncertain)} archivo(s) quedan pendientes de esa comprobación.")
+            uncertain_prs += 1
+            uncertain_paths.update(uncertain)
             deferred.update((path, number) for path in uncertain)
+    if uncertain_paths:
+        say(f"GitHub · {len(uncertain_paths)} archivo(s) pendientes de comprobar en {uncertain_prs} PR.")
     return found, {path: reason for path, reason in deferred.items() if path not in found}
 
 

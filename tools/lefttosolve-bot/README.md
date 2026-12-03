@@ -117,7 +117,7 @@ Si GitHub no puede listar los archivos de un PR, el publicador usa Git. Para los
 
 En los lotes, si falla la lista de archivos de un PR, el publicador consulta las rutas candidatas en su commit de GitHub. Aplaza los archivos que podrían coincidir y sigue preparando los que ya pudo comprobar. Si GitHub tampoco confirma las rutas candidatas, esos archivos siguen en cola.
 
-El panel muestra la búsqueda de PR por objetivo, el avance al revisar tus PR abiertos, la consulta de main y la subida de la rama. El publicador consulta tus PR en paralelo, conserva las listas de archivos ya confirmadas y limita el tiempo de comprobación por intento. Usa `ver-lote` para ver el enlace o el número de archivos verificados que siguen en cola.
+El panel muestra la búsqueda de PR por objetivo, el avance al revisar tus PR abiertos, la consulta de main y la subida de la rama. Para revisar tus PR, el publicador agrupa la consulta de commits. Lee las rutas en Git local y, si falta una rama, puede traerla de tu fork a un repositorio separado. Usa las listas detalladas de GitHub para los archivos que podrían coincidir. `ver-lote` muestra el enlace o el número de archivos verificados que siguen en cola.
 
 Para pasar una ejecución anterior al publicador por lotes, espera a que terminen las verificaciones en curso si quieres conservar esos resultados, detén el proceso con Ctrl+C y vuelve a ejecutar el comando con la versión actualizada y el mismo `--repo`. El publicador recupera las pruebas que ya habían quedado en cola.
 
