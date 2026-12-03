@@ -92,7 +92,12 @@ BRIEF_SECTION = re.compile(r"^== ([^\n]+?)(?:[ \t]+=+)?[ \t]*$", re.M)
 LEAN_CHECK_WRAPPER = """
 timeout() {
     case "${2-} ${3-} ${4-}" in
-        'lake build '*|'lake env lean')
+        'lake build '*)
+            shift
+            "$@" 2>&1 | tee "$LTS_LEAN_BUILD_LOG"
+            return "${PIPESTATUS[0]}"
+            ;;
+        'lake env lean')
             shift
             "$@"
             ;;
@@ -200,6 +205,13 @@ class BotError(RuntimeError):
 
 class CommandTimeout(BotError):
     pass
+
+
+class LeanModuleBuildError(BotError):
+    def __init__(self, module, log):
+        super().__init__(f"Lake no pudo compilar {module}.")
+        self.module = module
+        self.log = log
 
 
 class CodexError(BotError):
@@ -1112,21 +1124,31 @@ def check_proof(root, relative, proof, folder, *, proof_type="proof", timeout=No
     path = root / relative
     path.parent.mkdir(exist_ok=True)
     verdict_file = folder / "verdict.json"
+    build_log = folder / "lean-build.log"
     verdict_file.unlink(missing_ok=True)
+    build_log.unlink(missing_ok=True)
     # La apertura exclusiva evita sobrescribir un archivo preexistente.
     with path.open("x", encoding="utf-8") as output:
         output.write(proof)
     try:
         checked = command(
             ["bash", "-c", LEAN_CHECK_WRAPPER, "tools/check.sh", relative, str(verdict_file)],
-            root, timeout=timeout, check=False, stop=stop,
+            root, env=dict(os.environ, LTS_LEAN_BUILD_LOG=str(build_log.resolve())),
+            timeout=timeout, check=False, stop=stop,
         )
         try:
             verdict = json.loads(verdict_file.read_text(encoding="utf-8"))
         except (OSError, ValueError) as error:
             raise BotError("El verificador oficial no entregó un veredicto. Comprueba el setup.") from error
         if verdict.get("verdict") == "fault":
-            raise BotError("Fallo de configuración del verificador. " + str(verdict.get("reason")))
+            reason = str(verdict.get("reason"))
+            module = re.fullmatch(r"could not build imported module (\S+)", reason)
+            if module:
+                log = str(verdict.get("log") or checked.stderr or checked.stdout)
+                with suppress(OSError):
+                    log = build_log.read_text(encoding="utf-8", errors="replace") or log
+                raise LeanModuleBuildError(module[1], log)
+            raise BotError("Fallo de configuración del verificador. " + reason)
         if checked.returncode == 0 and verdict.get("verdict") == "accepted" and verdict.get("type") == proof_type:
             if proof_type == "step" and verdict.get("polarity") != "proof":
                 return {"reason": "Para un paso, demuestra la hipótesis del esqueleto."}
@@ -1250,6 +1272,7 @@ class Run:
     verified_root: Path | None = None
     state_lock: threading.Lock = field(default_factory=threading.Lock)
     checker_lock: threading.Lock = field(default_factory=threading.Lock)
+    failed_lean_modules: dict = field(default_factory=dict, init=False)
     publish_lock: threading.Lock = field(default_factory=threading.Lock)
     stop: threading.Event = field(default_factory=threading.Event)
     desk_changed: threading.Condition = field(default_factory=threading.Condition, init=False)
@@ -1304,6 +1327,44 @@ def save_progress(path, record):
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
     temporary.replace(path)
+
+
+def failed_step_module(run, item):
+    reduction = item.get("reduction")
+    if item.get("kind") != "step" or not isinstance(reduction, str):
+        return None
+    stem = re.sub(r"[^A-Za-z0-9]", "_", reduction)
+    with run.state_lock:
+        return run.failed_lean_modules.get(f"OMAReductions.R_{stem}")
+
+
+def check_candidate(run, item, relative, source, folder, **options):
+    if failure := failed_step_module(run, item):
+        return failure
+    try:
+        return check_proof(run.root, relative, source, folder, **options)
+    except LeanModuleBuildError as error:
+        log_path = run.folder / "lean-errors" / f"{item['id']}.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = log_path.with_suffix(".tmp")
+        temporary.write_text(error.log or str(error), encoding="utf-8")
+        temporary.replace(log_path)
+        reason = str(error)
+        first_error = LEAN_ERROR.search(error.log) or re.search(r"^error: .*?:[0-9]+:[0-9]+: (.+)$", error.log, re.M)
+        if first_error:
+            reason += " " + short_message(first_error[1])
+        failure = {"build_error": True, "reason": reason, "log_path": str(log_path)}
+        with run.state_lock:
+            run.failed_lean_modules[error.module] = failure
+        return failure
+
+
+def defer_lean_check(run, entry, progress, failure):
+    reason = f"Verificación aplazada. {failure['reason']}"
+    entry.update(reason=reason, lean_log=failure["log_path"])
+    run.record(entry)
+    progress.show(reason)
+    say(f"{entry['id']} · {reason} Registro {failure['log_path']}")
 
 
 def previous_rounds(run, problem_id, signature):
@@ -3161,14 +3222,19 @@ def try_reduction(run, item, assigned, entry, context, temporary, profile, secon
                 return False
             progress.show("Lean está verificando la reducción")
             checked_reduction = reduction_blob(run.root, item["reduction"]) if item["kind"] == "step" else None
-            diagnostic = check_proof(
-                run.root, artifact, candidate, candidate_folder, proof_type="reduction",
+            diagnostic = check_candidate(
+                run, item, artifact, candidate, candidate_folder, proof_type="reduction",
                 timeout=getattr(args, "lean_minutes", 0) * 60 or None, stop=stop,
             )
     except (CodexError, CommandTimeout, FileExistsError) as error:
         say(f"{item['id']} · reducción sin verificar. {short_message(error)}")
         return False
     if diagnostic:
+        if diagnostic.get("build_error"):
+            candidate_path = run.folder / "lean-errors" / f"{submission}.lean"
+            candidate_path.write_text(candidate, encoding="utf-8")
+            defer_lean_check(run, entry, progress, diagnostic)
+            return True
         say(f"{item['id']} · Lean rechazó la reducción. {short_message(diagnostic.get('reason'))}")
         return False
     summary = response.get("summary")
@@ -3467,8 +3533,8 @@ def attempt(run, item, profile, *, stop=None, team_profiles=None):
                         progress.show("Lean está verificando la prueba")
                         checking_at = time.monotonic()
                         checked_reduction = reduction_blob(root, item["reduction"]) if step else None
-                        diagnostic = check_proof(
-                            root, relative, proof, temporary,
+                        diagnostic = check_candidate(
+                            run, item, relative, proof, temporary,
                             proof_type="step" if step else "proof", timeout=lean_timeout, stop=stop,
                         )
                 except CommandTimeout:
@@ -3490,6 +3556,12 @@ def attempt(run, item, profile, *, stop=None, team_profiles=None):
                     )
                 checked_proofs.add(proof)
                 if diagnostic:
+                    if diagnostic.get("build_error"):
+                        if checkpoint:
+                            save_progress(checkpoint, dict(round_record, verdict="pendiente", diagnostic=diagnostic))
+                            entry["unfinished"] = True
+                        defer_lean_check(run, entry, progress, diagnostic)
+                        return True
                     if checkpoint:
                         save_progress(checkpoint, dict(round_record, verdict="rechazado", diagnostic=diagnostic))
                     if saved:
@@ -3730,6 +3802,9 @@ def checked_candidates(run):
 
 
 def tracked_attempt(run, item, profile, **options):
+    if failure := failed_step_module(run, item):
+        say(f"{item['id']} · aplazado por la misma compilación. {failure['reason']}")
+        return False
     account = run.args.codex_profiles.index(profile) + 1
     with run.activity.track(item, account):
         return attempt(run, item, profile, **options)
