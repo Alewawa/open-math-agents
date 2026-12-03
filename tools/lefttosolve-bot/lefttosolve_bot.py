@@ -2577,7 +2577,7 @@ def site_batch_files(run, jobs, own_submissions):
         parent = f"reductions/{item['reduction']}.lean" if item["kind"] == "step" else f"statements/{problem_id}.lean"
         checks[path] = (item, entry, signature, digest, proof, parent)
     if not checks:
-        return {}
+        return {}, False
     targets = set(checks) | {row[4] for row in checks.values()}
     status, pending_index = run.site.json(
         "/api/pending", view="earliest", by=run.user["login"], paths=",".join(sorted(targets)), stop=run.stop,
@@ -2588,7 +2588,7 @@ def site_batch_files(run, jobs, own_submissions):
     checks = {path: row for path, row in checks.items() if path not in pending and row[4] not in pending}
     if not checks:
         say("Left to Solve indica que estos archivos ya tienen un PR pendiente.")
-        return {}
+        return {}, False
     paths = list(dict.fromkeys(name for path, row in checks.items() for name in (path, row[4], row[5])))
     main, limited = site_main_blobs(run.root, paths, stop=run.stop)
     files = {}
@@ -2617,7 +2617,7 @@ def site_batch_files(run, jobs, own_submissions):
         files[path] = (entry, source, digest)
     if limited and not files:
         raise GitHubUnavailable("GitHub limitó las consultas REST de main. El lote sigue guardado para otro intento.")
-    return files
+    return files, limited
 
 
 def verify_site_ssh_key(run, key):
@@ -2727,6 +2727,7 @@ def submit_site_batch(run, files, key):
         run.record_many(entries)
     sent = sum(entry["status"] == "enviado" for entry in entries)
     say(f"Left to Solve · {sent} recibido(s), {len(entries) - sent} ya en main, {len(files) - len(entries)} en cola · {url}")
+    return sent, len(entries) - sent
 
 
 def send_saved_to_site(run):
@@ -2740,8 +2741,8 @@ def send_saved_to_site(run):
         blocked = set(read_batch_journal(run.folder / "pending-batch.json").get("files", {}))
         blocked.update(read_batch_journal(review / "pending-batch.json").get("files", {}))
         sent = read_batch_journal(review / "state.json")
-        pending = [job for job in verified_batch_jobs(run)
-                   if job[0]["id"] not in blocked and sent.get(job[0]["id"], {}).get("sent_digest") != job[3]]
+        verified = [job for job in verified_batch_jobs(run) if sent.get(job[0]["id"], {}).get("sent_digest") != job[3]]
+        pending = [job for job in verified if job[0]["id"] not in blocked]
         if not pending:
             say("No hay archivos verificados pendientes fuera de un lote de GitHub ya preparado.")
             return
@@ -2757,16 +2758,29 @@ def send_saved_to_site(run):
             raise SiteUnavailable("Left to Solve no confirmó tu historial reciente de PR.")
         own = {item["id"] for item in index["submissions"] if isinstance(item, dict)
                and isinstance(item.get("id"), str) and item.get("state") in ("sent", "verdict", "accepted")}
+        total = len(pending)
+        received = already_on_main = batches = 0
         while pending:
             model = pending[0][1].get("model")
             jobs = list(islice((job for job in pending if job[1].get("model") == model), BATCH_SIZE))
             selected = {job[0]["id"] for job in jobs}
             pending = [job for job in pending if job[0]["id"] not in selected]
-            files = site_batch_files(run, jobs, own)
+            files, limited = site_batch_files(run, jobs, own)
             if files:
-                submit_site_batch(run, files, key)
-                return
-        say("Los archivos restantes siguen en cola. Revisa las comprobaciones indicadas arriba.")
+                confirmed, merged = submit_site_batch(run, files, key)
+                if not run.args.todos:
+                    return
+                batches += 1
+                received += confirmed
+                already_on_main += merged
+            if limited:
+                say("GitHub limitó las consultas de main. Dejé el resto en cola para otra ejecución.")
+                break
+        if run.args.todos:
+            say(f"Resumen · {batches} lote(s), {received} recibido(s), {already_on_main} ya en main, "
+                f"{total - received - already_on_main} en cola y {len(verified) - total} en lotes de GitHub ya preparados.")
+        else:
+            say("Los archivos restantes siguen en cola. Revisa las comprobaciones indicadas arriba.")
 
 
 class Publisher:
@@ -4207,6 +4221,7 @@ def options():
     direct.add_argument("--cuenta", required=True, help="Usuario de GitHub registrado en Left to Solve.")
     direct.add_argument("--clave-ssh", type=Path, default=Path("~/.ssh/id_ed25519"),
                         help="Ruta de una clave SSH registrada en esa cuenta.")
+    direct.add_argument("--todos", action="store_true", help="Revisa toda la cola y envía los lotes listos en esta ejecución.")
     review = sub.add_parser("ver-lote", help="Muestra el enlace de GitHub si la rama del lote ya está subida.")
     prepare = sub.add_parser("preparar-lote", help="Agrupa archivos verificados para revisión o envío manual.")
     prepare.add_argument("--enviar", action="store_true", help="Abre el PR del lote en GitHub.")
