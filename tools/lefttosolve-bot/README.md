@@ -115,6 +115,8 @@ Cada lote comprueba los objetivos, las dependencias en `main` y los PR abiertos 
 
 Si GitHub no puede listar los archivos de un PR, el publicador usa Git. Para los PR individuales que abrió el bot, comprueba el archivo contra la base registrada en GitHub con el commit que ya esté en el checkout. Si hace falta descargarlo, usa la rama del fork en un repositorio temporal. Si tampoco puede confirmar la comparación, conserva el lote para el siguiente intento.
 
+En los lotes, si falla la lista de archivos de un PR, el publicador consulta las rutas candidatas en su commit de GitHub. Aplaza los archivos que podrían coincidir y sigue preparando los que ya pudo comprobar. Si GitHub tampoco confirma las rutas candidatas, esos archivos siguen en cola.
+
 Para pasar una ejecución anterior al publicador por lotes, espera a que terminen las verificaciones en curso si quieres conservar esos resultados, detén el proceso con Ctrl+C y vuelve a ejecutar el comando con la versión actualizada y el mismo `--repo`. El publicador recupera las pruebas que ya habían quedado en cola.
 
 `--proponer-reducciones` aparta hasta ocho minutos del presupuesto de Codex para intentar una reducción si la prueba falla y el sitio ofrece un esqueleto válido. El bot guarda solo las reducciones que aprueba Lean. Si el archivo ya existe en `main` o aparece un PR de prueba para ese objetivo, conserva el resultado local y omite el envío duplicado.

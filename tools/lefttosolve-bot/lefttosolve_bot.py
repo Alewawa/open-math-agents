@@ -481,13 +481,16 @@ def reduction_steps(run, parent, *, detail=None):
         }
 
 
-def gh_json(endpoint, *args, cwd=None, stop=None, quick=False):
+def gh_json(endpoint, *args, cwd=None, stop=None, quick=False, timeout=None):
     delays = (None,) if quick else (*GITHUB_RETRY_DELAYS, None)
     for delay in delays:
         if endpoint == "search/issues":
             github_search.wait(stop)
         try:
-            response = command(["gh", "api", endpoint, *args], cwd, timeout=8 if quick else 50, check=False, stop=stop)
+            response = command(
+                ["gh", "api", endpoint, *args], cwd, timeout=timeout if timeout is not None else (8 if quick else 50),
+                check=False, stop=stop,
+            )
         except CommandTimeout:
             issue = "GitHub tardó demasiado en responder"
         else:
@@ -668,18 +671,26 @@ def pr_changed_paths(repo, ancestor, head, *, stop):
     return {path for path in changed.split("\0") if path}
 
 
-def github_pr_metadata(number, fields, *, stop):
+def github_pr_query(number, fields, *, stop, timeout=8):
     owner, name = UPSTREAM.split("/")
     query = (
         "query($owner:String!, $name:String!, $number:Int!) {"
-        " repository(owner:$owner,name:$name) { pullRequest(number:$number) { " + fields + " } } }"
+        " repository(owner:$owner,name:$name) { " + fields + " } }"
     )
-    pr = gh_json(
+    reply = gh_json(
         "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}",
-        "-F", f"number={number}", stop=stop, quick=True,
+        "-F", f"number={number}", stop=stop, quick=True, timeout=timeout,
     )
-    for key in ("data", "repository", "pullRequest"):
-        pr = pr.get(key) if isinstance(pr, dict) else None
+    data = reply.get("data") if isinstance(reply, dict) and not reply.get("errors") else None
+    repository = data.get("repository") if isinstance(data, dict) else None
+    if not isinstance(repository, dict):
+        raise GitHubUnavailable(f"GitHub no pudo comprobar el PR #{number}.")
+    return repository
+
+
+def github_pr_metadata(number, fields, *, stop):
+    repository = github_pr_query(number, f"pullRequest(number:$number) {{ {fields} }}", stop=stop)
+    pr = repository.get("pullRequest")
     if not isinstance(pr, dict):
         raise GitHubUnavailable(f"GitHub no pudo confirmar los metadatos del PR #{number}.")
     return pr
@@ -714,14 +725,14 @@ def pr_diff_proof_paths(number, *, stop=None):
     return set(GITHUB_PROOF_DIFF.findall(result.stdout)) if result.returncode == 0 else set()
 
 
-def find_pending_proofs(problem_ids, *, stop=None, quick=False, directory="proofs", worktree=None):
+def find_pending_proofs(problem_ids, *, stop=None, quick=False, directory="proofs", worktree=None, inspect=None):
     if not problem_ids:
         return {}
     quoted = [f'"{problem_id}"' for problem_id in problem_ids]
     titles = " OR ".join(quoted)
     if len(quoted) > 1 and len(titles) > 185:
         midpoint = len(quoted) // 2
-        options = dict(stop=stop, quick=quick, directory=directory, worktree=worktree)
+        options = dict(stop=stop, quick=quick, directory=directory, worktree=worktree, inspect=inspect)
         return find_pending_proofs(problem_ids[:midpoint], **options) | find_pending_proofs(problem_ids[midpoint:], **options)
     selector = titles if len(quoted) == 1 else f"({titles})"
     search = gh_json(
@@ -740,7 +751,9 @@ def find_pending_proofs(problem_ids, *, stop=None, quick=False, directory="proof
             raise GitHubUnavailable("GitHub no pudo confirmar los PR de este objetivo.")
         found = {}
         for problem_id in problem_ids:
-            found.update(find_pending_proofs([problem_id], stop=stop, quick=quick, directory=directory, worktree=worktree))
+            found.update(find_pending_proofs(
+                [problem_id], stop=stop, quick=quick, directory=directory, worktree=worktree, inspect=inspect,
+            ))
         return found
     remaining = {f"{directory}/{problem_id}.lean": problem_id for problem_id in problem_ids}
     found = {}
@@ -756,7 +769,7 @@ def find_pending_proofs(problem_ids, *, stop=None, quick=False, directory="proof
             continue
         pr = OpenProofPR(item["number"], (item.get("user") or {}).get("login") or "")
         try:
-            paths = pr_proof_paths(pr.number, stop=stop, quick=quick, worktree=worktree)
+            paths = inspect(pr.number) if inspect else pr_proof_paths(pr.number, stop=stop, quick=quick, worktree=worktree)
         except GitHubUnavailable as error:
             if not quick:
                 raise
@@ -782,45 +795,45 @@ def pending(problem_id, *, stop=None, quick=False):
     return find_pending_proofs([problem_id], stop=stop, quick=quick).get(problem_id)
 
 
+def own_open_pr_entries(owner, *, stop):
+    for page in range(1, 11):
+        search = gh_json(
+            "search/issues", "--method", "GET", "-F", "per_page=100", "-F", f"page={page}",
+            "-f", f"q=repo:{UPSTREAM} is:pr is:open base:main author:{owner}", stop=stop,
+        )
+        if (
+            not isinstance(search, dict) or search.get("incomplete_results") is not False
+            or type(search.get("total_count")) is not int or not isinstance(search.get("items"), list)
+        ):
+            raise GitHubUnavailable("GitHub devolvió una búsqueda incompleta de tus PR abiertos.")
+        items = search["items"]
+        for item in items:
+            if not isinstance(item, dict) or type(item.get("number")) is not int:
+                raise GitHubUnavailable("GitHub devolvió un PR propio incompleto.")
+            if item.get("state") != "closed":
+                yield item
+        if search["total_count"] <= (page - 1) * 100 + len(items):
+            return
+        if len(items) < 100:
+            raise GitHubUnavailable("GitHub omitió resultados de tus PR abiertos.")
+    raise GitHubUnavailable("GitHub limitó la lista de tus PR abiertos.")
+
+
 def own_open_proof(run, problem_id, *, stop=None, directory="proofs"):
     stop = run.stop if stop is None else stop
     owner = run.user["login"]
     if run.own_pr_owner != owner or time.monotonic() >= run.own_pr_checked_until:
         found = {}
         active = {}
-        for page in range(1, 11):
-            search = gh_json(
-                "search/issues", "--method", "GET", "-F", "per_page=100", "-F", f"page={page}",
-                "-f", f"q=repo:{UPSTREAM} is:pr is:open base:main author:{owner}", stop=stop,
-            )
-            if (
-                not isinstance(search, dict) or search.get("incomplete_results") is not False
-                or type(search.get("total_count")) is not int or not isinstance(search.get("items"), list)
-            ):
-                raise GitHubUnavailable("GitHub devolvió una búsqueda incompleta de tus PR abiertos.")
-            items = search["items"]
-            if not items and search["total_count"] > (page - 1) * 100:
-                raise GitHubUnavailable("GitHub omitió una página de tus PR abiertos.")
-            for item in items:
-                if not isinstance(item, dict) or type(item.get("number")) is not int:
-                    raise GitHubUnavailable("GitHub devolvió un PR propio incompleto.")
-                if item.get("state") == "closed":
-                    continue
-                number = item["number"]
-                updated = item.get("updated_at")
-                cache = run.own_pr_files.get(number)
-                paths = cache[1] if updated and cache and cache[0] == updated else pr_proof_paths(number, stop=stop, worktree=run.root)
-                active[number] = (updated, paths)
-                run.own_pr_files[number] = (updated, paths)
-                pr = OpenProofPR(number, owner)
-                for path in paths:
-                    found.setdefault(path, pr)
-            if search["total_count"] <= (page - 1) * 100 + len(items):
-                break
-            if len(items) < 100:
-                raise GitHubUnavailable("GitHub omitió resultados de tus PR abiertos.")
-        else:
-            raise GitHubUnavailable("GitHub limitó la lista de tus PR abiertos.")
+        for item in own_open_pr_entries(owner, stop=stop):
+            number, updated = item["number"], item.get("updated_at")
+            cache = run.own_pr_files.get(number)
+            paths = cache[1] if updated and cache and cache[0] == updated else pr_proof_paths(number, stop=stop, worktree=run.root)
+            active[number] = (updated, paths)
+            run.own_pr_files[number] = (updated, paths)
+            pr = OpenProofPR(number, owner)
+            for path in paths:
+                found.setdefault(path, pr)
         run.own_pr_owner = owner
         run.own_pr_files = active
         run.own_pr_index = found
@@ -835,12 +848,12 @@ def own_open_proof(run, problem_id, *, stop=None, directory="proofs"):
     return None
 
 
-def open_proof_on_head(problem_id, head, *, stop=None, directory="proofs"):
+def open_proof_on_head(problem_id, head, *, stop=None, directory="proofs", quick=False):
     if not head:
         return None
     entries = gh_json(
         f"repos/{UPSTREAM}/pulls", "--method", "GET",
-        "-f", f"head={head}", "-f", "base=main", "-f", "state=open", stop=stop,
+        "-f", f"head={head}", "-f", "base=main", "-f", "state=open", stop=stop, quick=quick,
     )
     if not isinstance(entries, list):
         raise GitHubUnavailable("GitHub devolvió una lista incompleta de PR de la rama de envío.")
@@ -850,7 +863,7 @@ def open_proof_on_head(problem_id, head, *, stop=None, directory="proofs"):
         if entry.get("state") == "closed":
             continue
         number = entry["number"]
-        if f"{directory}/{problem_id}.lean" in pr_proof_paths(number, stop=stop):
+        if f"{directory}/{problem_id}.lean" in pr_proof_paths(number, stop=stop, quick=quick):
             return OpenProofPR(number, (entry.get("user") or {}).get("login") or "")
     return None
 
@@ -1749,7 +1762,7 @@ def send_batch(run, batch, *, recheck):
         changed = git(run.root, "diff", "--name-only", batch["base"], "FETCH_HEAD", "--", *batch["dependencies"], stop=stop)
         paths = {file["path"] for file in batch["files"].values()}
         paths.update(f"proofs/{problem_id}.lean" for problem_id in batch["files"])
-        if changed.stdout or batch_pending_prs(run, paths):
+        if changed.stdout or any(batch_pending_prs(run, paths)):
             return None
     fork = f"https://github.com/{owner}/open-math-agents.git"
     ref = f"refs/heads/{branch}"
@@ -1773,6 +1786,52 @@ def send_batch(run, batch, *, recheck):
     raise GitHubUnavailable(f"GitHub no confirmó el PR del lote. {short_message(result.stderr or result.stdout)}")
 
 
+def possible_pr_paths(number, paths, *, stop, worktree=None):
+    if not paths:
+        return set()
+    fields = "state baseRefName headRefOid"
+    pr = github_pr_metadata(number, fields, stop=stop)
+    if pr.get("state") in ("CLOSED", "MERGED"):
+        return set()
+    revision = pr.get("headRefOid")
+    if (
+        pr.get("state") != "OPEN" or not isinstance(pr.get("baseRefName"), str)
+        or not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision)
+    ):
+        raise GitHubUnavailable(f"GitHub no confirmó la revisión del PR #{number}.")
+    if pr["baseRefName"] != "main":
+        return set()
+    # Si una ruta no existe en el commit del PR, este no puede añadirla ni modificarla.
+    if worktree is not None:
+        with suppress(BotError, UnicodeError):
+            local = git(
+                worktree, "ls-tree", "-r", "-z", "--name-only", revision, "--", *sorted(paths), timeout=8, stop=stop,
+            )
+            return paths.intersection(local.stdout.split("\0"))
+    possible = set(paths)
+    metadata_keys = fields.split()
+    ordered = iter(sorted(paths))
+    while group := list(islice(ordered, 12)):
+        candidates = {f"file{index}": path for index, path in enumerate(group)}
+        objects = " ".join(
+            f"{alias}:object(expression:{json.dumps(f'{revision}:{path}')}) {{ oid }}"
+            for alias, path in candidates.items()
+        )
+        query = f"pullRequest(number:$number) {{ {fields} }} {objects}"
+        try:
+            data = github_pr_query(number, query, stop=stop, timeout=15)
+        except BotError:
+            continue
+        head = data.get("pullRequest")
+        if not isinstance(head, dict) or any(head.get(key) != pr.get(key) for key in metadata_keys):
+            raise GitHubUnavailable(f"El PR #{number} cambió durante la comprobación.")
+        for alias in candidates:
+            if alias not in data or (data[alias] is not None and not isinstance(data[alias], dict)):
+                raise GitHubUnavailable(f"GitHub omitió rutas del PR #{number}.")
+        possible.difference_update(path for alias, path in candidates.items() if data[alias] is None)
+    return possible
+
+
 def batch_pending_prs(run, paths):
     # La lista del sitio incluye lotes cuyos títulos y descripciones pueden omitir el ID.
     stop = run.stop
@@ -1790,13 +1849,57 @@ def batch_pending_prs(run, paths):
                 and data["pr"] > 0 and isinstance(data.get("by"), str)
             ):
                 found[path] = OpenProofPR(data["pr"], data["by"])
+    checked, unclear = {}, {}
+
+    def inspect(number):
+        if number not in checked:
+            try:
+                checked[number] = pr_proof_paths(number, stop=stop, quick=True)
+            except BotError:
+                checked[number] = None
+                try:
+                    unclear[number] = possible_pr_paths(number, paths - found.keys(), stop=stop, worktree=run.root)
+                except BotError:
+                    unclear[number] = paths - found.keys()
+        return checked[number] or set()
+
     for directory in ("proofs", "reductions"):
         ids = [Path(path).stem for path in paths if path not in found and path.startswith(f"{directory}/")]
         found.update({
             f"{directory}/{problem_id}.lean": pr
-            for problem_id, pr in find_pending_proofs(ids, stop=stop, directory=directory, worktree=run.root).items()
+            for problem_id, pr in find_pending_proofs(ids, stop=stop, directory=directory, inspect=inspect).items()
         })
-    return found
+    if paths - found.keys():
+        active = {}
+        owner = run.user["login"]
+        for item in own_open_pr_entries(owner, stop=stop):
+            if not (paths - found.keys()):
+                break
+            number, updated = item["number"], item.get("updated_at")
+            cache = run.own_pr_files.get(number)
+            if updated and cache and cache[0] == updated:
+                changed = cache[1]
+                active[number] = cache
+                unclear.pop(number, None)
+            else:
+                changed = inspect(number)
+                if updated and checked[number] is not None:
+                    active[number] = (updated, changed)
+            overlapping = (paths - found.keys()) & changed
+            if overlapping:
+                try:
+                    if own_pr_state(number, stop=stop):
+                        found.update((path, OpenProofPR(number, owner)) for path in overlapping)
+                except BotError:
+                    unclear[number] = overlapping
+        run.own_pr_files = active
+    deferred = {}
+    for number, uncertain in unclear.items():
+        uncertain = uncertain - found.keys()
+        if uncertain:
+            say(f"GitHub · PR #{number} sin confirmar. {len(uncertain)} archivo(s) quedan pendientes de esa comprobación.")
+            deferred.update((path, number) for path in uncertain)
+    return found, deferred
 
 
 def batch_targets(run, jobs):
@@ -1810,7 +1913,7 @@ def batch_targets(run, jobs):
         return {}, []
     if not run.user:
         run.user = github_account(create_pr=True, stop=run.stop)
-    waiting = batch_pending_prs(run, set(paths) | {f"proofs/{job[0]['id']}.lean" for job in paths.values()})
+    waiting, deferred = batch_pending_prs(run, set(paths) | {f"proofs/{job[0]['id']}.lean" for job in paths.values()})
     ready, retry = {}, []
     for path, job in paths.items():
         item, entry, signature, digest = job
@@ -1818,15 +1921,24 @@ def batch_targets(run, jobs):
         target = f"proofs/{problem_id}.lean"
         directory, submission = Path(path).parent.name, Path(path).stem
         entry.pop("reason", None)
-        previous_pr = (
-            open_proof_on_head(submission, entry.get("pr_head"), stop=run.stop, directory=directory)
-            or waiting.get(path)
-            or own_open_proof(run, submission, stop=run.stop, directory=directory)
-        )
+        try:
+            previous_pr = waiting.get(path) or open_proof_on_head(
+                submission, entry.get("pr_head"), stop=run.stop, directory=directory, quick=True,
+            )
+        except BotError as error:
+            entry["reason"] = f"Envío aplazado. {short_message(error)}"
+            run.record(entry)
+            retry.append(job)
+            continue
         if previous_pr:
             mark_open_proof(run, entry, previous_pr)
-        elif path != target and (competing := waiting.get(target) or own_open_proof(run, problem_id, stop=run.stop)):
+        elif path != target and (competing := waiting.get(target)):
             entry.update(pending_pr=competing.url, reason="Ya hay un PR de prueba para este objetivo.")
+        elif (number := deferred.get(path) or deferred.get(target)) is not None:
+            entry["reason"] = f"Envío aplazado hasta confirmar si el PR #{number} incluye este archivo."
+            run.record(entry)
+            retry.append(job)
+            continue
         else:
             entry.pop("pending_pr", None)
             try:
@@ -1924,7 +2036,7 @@ def finish_batch(run, manifest, *, recheck=True):
     url = send_batch(run, batch, recheck=recheck)
     if url is None:
         manifest.unlink()
-        say("Se volvió a poner el lote en cola porque cambiaron main o los PR de sus objetivos.")
+        say("Se volvió a poner el lote en cola para revisar main y los PR de sus objetivos.")
         return
     entries = []
     for problem_id, file in batch["files"].items():
