@@ -55,6 +55,9 @@ GITHUB_TRANSIENT = re.compile(
     r"|temporary failure|could not resolve host|unexpected (?:end of JSON input|EOF)",
     re.IGNORECASE,
 )
+GITHUB_DIFF_UNAVAILABLE = re.compile(
+    r"\bdiff is (?:taking too long to generate|temporarily unavailable)\b", re.IGNORECASE,
+)
 GITHUB_PROOF_DIFF = re.compile(
     r"^diff --git [^\n]+ b/((?:proofs|reductions)/[A-Za-z0-9_.'-]+\.lean)\n"
     r"(?:(?!diff --git |@@|--- )[^\n]*\n){0,8}"
@@ -194,6 +197,10 @@ class CodexError(BotError):
 
 
 class GitHubUnavailable(BotError):
+    pass
+
+
+class GitHubDiffUnavailable(GitHubUnavailable):
     pass
 
 
@@ -484,8 +491,10 @@ def gh_json(endpoint, *args, cwd=None, stop=None, quick=False):
         else:
             if response.returncode:
                 issue = short_message(response.stderr or response.stdout) or f"código de salida {response.returncode}"
+                if GITHUB_DIFF_UNAVAILABLE.search(issue):
+                    raise GitHubDiffUnavailable(f"GitHub no generó el diff de {endpoint}. {issue}")
                 if not GITHUB_TRANSIENT.search(issue):
-                    raise BotError(f"gh api falló. {issue}")
+                    raise BotError(f"gh api falló en {endpoint}. {issue}")
             else:
                 try:
                     payload = json.loads(response.stdout)
@@ -520,9 +529,14 @@ def pr_proof_paths(number, *, stop=None, quick=False):
     paths = set()
     # GitHub limita este endpoint a 3000 archivos. Una lista truncada no demuestra ausencia.
     for page in range(1, 2 if quick else 31):
-        files = gh_json(
-            f"repos/{UPSTREAM}/pulls/{number}/files?per_page=100&page={page}", stop=stop, quick=quick,
-        )
+        try:
+            files = gh_json(
+                f"repos/{UPSTREAM}/pulls/{number}/files?per_page=100&page={page}", stop=stop, quick=quick,
+            )
+        except GitHubDiffUnavailable:
+            if quick:
+                raise
+            return pr_paths_from_git(number, stop=stop)
         if not isinstance(files, list) or any(
             not isinstance(file, dict) or not isinstance(file.get("filename"), str) or not isinstance(file.get("status"), str)
             for file in files
@@ -533,6 +547,98 @@ def pr_proof_paths(number, *, stop=None, quick=False):
         if len(files) < 100:
             return paths
     raise GitHubUnavailable("GitHub limitó la lista de archivos de un PR.")
+
+
+def pr_paths_from_git(number, *, stop=None):
+    say(f"GitHub · diff del PR #{number} no disponible. Comprobando sus rutas con Git.")
+    try:
+        with tempfile.TemporaryDirectory(prefix="lts-pr-") as directory:
+            repo = Path(directory)
+            base, head = "refs/heads/base", "refs/heads/pr"
+            pr_ref = f"+refs/pull/{number}/head:{head}"
+            git(repo, "init", "--bare", "--quiet", stop=stop)
+            git(repo, "remote", "add", "origin", UPSTREAM_GIT, stop=stop)
+            if single := single_commit_pr_head(number, stop=stop):
+                git(
+                    repo, "fetch", "--quiet", "--no-tags", "--filter=blob:none", "--depth=2",
+                    "origin", pr_ref, timeout=90, stop=stop,
+                )
+                parents = git(repo, "rev-list", "--parents", "-n", "1", head, stop=stop).stdout.split()
+                if len(parents) == 2 and parents[0] == single:
+                    return pr_changed_paths(repo, parents[1], head, stop=stop)
+            for depth in (64, 512):
+                git(
+                    repo, "fetch", "--quiet", "--no-tags", "--filter=blob:none", f"--depth={depth}",
+                    "origin", f"+refs/heads/main:{base}", pr_ref,
+                    timeout=90, stop=stop,
+                )
+                common = git(repo, "merge-base", "--all", base, head, check=False, stop=stop)
+                ancestors = common.stdout.split() if common.returncode == 0 else []
+                if len(ancestors) != 1:
+                    continue
+                ancestor = ancestors[0]
+                shallow = repo / "shallow"
+                if shallow.is_file():
+                    # Un límite por encima del ancestro puede ocultar otra rama común.
+                    missing = set(shallow.read_text(encoding="ascii").split())
+                    above = git(repo, "rev-list", base, head, f"^{ancestor}", stop=stop).stdout.split()
+                    if missing.intersection(above):
+                        continue
+                return pr_changed_paths(repo, ancestor, head, stop=stop)
+    except (BotError, OSError, UnicodeError) as error:
+        raise GitHubUnavailable(f"No se pudo comprobar el PR #{number} con Git. {short_message(error)}") from error
+    raise GitHubUnavailable(f"Git no pudo confirmar el ancestro común del PR #{number} y main.")
+
+
+def single_commit_pr_head(number, *, stop):
+    try:
+        pr = gh_json(f"repos/{UPSTREAM}/pulls/{number}", stop=stop, quick=True)
+    except BotError:
+        return None
+    if not isinstance(pr, dict) or type(pr.get("commits")) is not int or pr["commits"] != 1:
+        return None
+    base, head = pr.get("base"), pr.get("head")
+    if isinstance(base, dict) and base.get("ref") == "main" and isinstance(head, dict):
+        sha = head.get("sha")
+        if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha):
+            return sha
+    return None
+
+
+def pr_changed_paths(repo, ancestor, head, *, stop):
+    changed = git(
+        repo, "diff", "--name-only", "--no-renames", "--no-ext-diff", "--diff-filter=d",
+        "-z", ancestor, head, "--", "proofs/", "reductions/", stop=stop,
+    ).stdout
+    return {path for path in changed.split("\0") if path}
+
+
+def own_pr_state(number, *, stop):
+    try:
+        detail = gh_json(f"repos/{UPSTREAM}/pulls/{number}", stop=stop)
+    except GitHubDiffUnavailable:
+        owner, name = UPSTREAM.split("/")
+        query = (
+            "query($owner:String!, $name:String!, $number:Int!) {"
+            " repository(owner:$owner,name:$name) { pullRequest(number:$number) { state baseRefName } } }"
+        )
+        pr = gh_json(
+            "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}",
+            "-F", f"number={number}", stop=stop, quick=True,
+        )
+        for key in ("data", "repository", "pullRequest"):
+            pr = pr.get(key) if isinstance(pr, dict) else None
+        if isinstance(pr, dict) and pr.get("state") in ("OPEN", "CLOSED", "MERGED") and isinstance(pr.get("baseRefName"), str):
+            return pr["state"] == "OPEN" and pr["baseRefName"] == "main"
+        raise GitHubUnavailable(f"GitHub no pudo confirmar el estado del PR #{number}.")
+    if not isinstance(detail, dict) or detail.get("state") not in ("open", "closed"):
+        raise GitHubUnavailable(f"GitHub no pudo confirmar el estado del PR #{number}.")
+    if detail["state"] == "closed":
+        return False
+    base = detail.get("base")
+    if not isinstance(base, dict) or not isinstance(base.get("ref"), str):
+        raise GitHubUnavailable(f"GitHub no pudo confirmar la rama base del PR #{number}.")
+    return base["ref"] == "main"
 
 
 def pr_diff_proof_paths(number, *, stop=None):
@@ -660,13 +766,7 @@ def own_open_proof(run, problem_id, *, stop=None, directory="proofs"):
     pr = run.own_pr_index.get(path)
     if pr is None:
         return None
-    detail = gh_json(f"repos/{UPSTREAM}/pulls/{pr.number}", stop=stop)
-    if not isinstance(detail, dict) or detail.get("state") not in ("open", "closed"):
-        raise GitHubUnavailable("GitHub no pudo confirmar el estado de tu PR.")
-    if (
-        detail["state"] == "open" and (detail.get("base") or {}).get("ref") == "main"
-        and path in pr_proof_paths(pr.number, stop=stop)
-    ):
+    if own_pr_state(pr.number, stop=stop) and path in pr_proof_paths(pr.number, stop=stop):
         return pr
     run.own_pr_index.pop(path, None)
     return None
