@@ -45,6 +45,8 @@ GITHUB_PUBLICATION_COOLDOWN = 60
 GITHUB_PREFLIGHT_INTERVAL = 60
 PUBLICATION_RETRY_DELAY = 60
 MAX_PUBLICATION_RETRIES = 2
+BATCH_SIZE = 20
+BATCH_WAIT = 15 * 60
 OWN_PR_CACHE_SECONDS = 60
 CONSULTATION_SECONDS = 90
 GITHUB_TRANSIENT = re.compile(
@@ -1069,13 +1071,17 @@ class Run:
             return self.journal.get(problem_id, {}).copy()
 
     def record(self, entry):
+        self.record_many([entry])
+
+    def record_many(self, entries):
         with self.state_lock:
-            self.journal[entry["id"]] = dict(entry, updated_at=time.time())
+            changes = {entry["id"]: dict(entry, updated_at=time.time()) for entry in entries}
             staging = self.folder / "state.tmp"
             staging.write_text(
-                json.dumps(self.journal, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+                json.dumps(self.journal | changes, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
             )
             staging.replace(self.folder / "state.json")
+            self.journal.update(changes)
 
 
 def draft_file(run, problem_id):
@@ -1103,7 +1109,8 @@ def previous_rounds(run, problem_id, signature):
 
 def should_attempt(run, problem_id):
     previous = run.previous(problem_id)
-    if (getattr(run.args, "dejar_notas", False) or getattr(run.args, "cola_envios", False)) and (
+    publish_only = getattr(run.args, "action", None) == "enviar-pendientes"
+    if not publish_only and (getattr(run.args, "dejar_notas", False) or getattr(run.args, "cola_envios", False)) and (
         previous.get("status") == "verificado" or (run.folder / "verified" / f"{problem_id}.lean").is_file()
     ):
         return False
@@ -1538,6 +1545,233 @@ def publish_from_disk(run, item, entry, signature, digest):
                 say(f"{problem_id} · etapa de envío {time.monotonic() - started:.1f} s")
 
 
+def batch_pr_on_head(batch, *, stop):
+    pulls = gh_json(
+        f"repos/{UPSTREAM}/pulls", "--method", "GET",
+        "-f", f"head={batch['head']}", "-f", "base=main", "-f", "state=all", stop=stop,
+    )
+    if not isinstance(pulls, list):
+        raise GitHubUnavailable("GitHub no confirmó los PR de la rama del lote.")
+    expected = {file["path"] for file in batch["files"].values()}
+    for pr in pulls:
+        if not isinstance(pr, dict) or type(pr.get("number")) is not int:
+            raise GitHubUnavailable("GitHub devolvió un PR del lote incompleto.")
+        if (pr.get("head") or {}).get("sha") != batch["commit"]:
+            continue
+        if pr_proof_paths(pr["number"], stop=stop) != expected:
+            raise GitHubUnavailable("GitHub no confirmó los archivos de ese lote.")
+        return OpenProofPR(pr["number"]).url
+    if pulls:
+        raise GitHubUnavailable("La rama del lote apunta a otra revisión en GitHub.")
+    return None
+
+
+def send_batch(run, batch, *, recheck):
+    stop = run.stop
+    if url := batch_pr_on_head(batch, stop=stop):
+        return url
+    owner, _, branch = batch["head"].partition(":")
+    if not run.user:
+        run.user = github_account(create_pr=True, stop=stop)
+    if run.user["login"].casefold() != owner.casefold():
+        raise BotError(f"El lote pendiente está asociado a la cuenta de GitHub {owner}.")
+    if recheck:
+        # Si el PR no llegó a crearse, no publiques una revisión preparada antes de una caída.
+        git(run.root, "fetch", "--depth=1", "--no-tags", UPSTREAM_GIT, "refs/heads/main", timeout=180, stop=stop)
+        changed = git(run.root, "diff", "--name-only", batch["base"], "FETCH_HEAD", "--", *batch["dependencies"], stop=stop)
+        paths = {file["path"] for file in batch["files"].values()}
+        paths.update(f"proofs/{problem_id}.lean" for problem_id in batch["files"])
+        if changed.stdout or batch_pending_prs(run, paths):
+            return None
+    fork = f"https://github.com/{owner}/open-math-agents.git"
+    ref = f"refs/heads/{branch}"
+    remote = git(run.root, "ls-remote", "--refs", fork, ref, stop=stop).stdout.split()
+    if remote and remote[0] != batch["commit"]:
+        raise BotError(f"La rama {batch['head']} tiene otro contenido.")
+    if not remote:
+        git(
+            run.root, "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
+            "push", fork, f"{batch['commit']}:{ref}", timeout=120, stop=stop,
+        )
+    result = command([
+        "gh", "pr", "create", "--repo", UPSTREAM, "--base", "main", "--head", batch["head"],
+        "--title", batch["title"], "--body", batch["body"],
+    ], run.root, timeout=90, check=False, stop=stop)
+    url = result.stdout.strip()
+    if result.returncode == 0 and re.fullmatch(rf"https://github\.com/{re.escape(UPSTREAM)}/pull/[1-9][0-9]*", url):
+        return url
+    if url := batch_pr_on_head(batch, stop=stop):
+        return url
+    raise GitHubUnavailable(f"GitHub no confirmó el PR del lote. {short_message(result.stderr or result.stdout)}")
+
+
+def batch_pending_prs(run, paths):
+    # La lista del sitio incluye lotes cuyos títulos y descripciones pueden omitir el ID.
+    stop = run.stop
+    found = {}
+    try:
+        status, index = run.site.json(
+            "/api/pending", view="earliest", paths=",".join(sorted(paths)), by=run.user["login"], quick=True, stop=stop,
+        )
+    except BotError:
+        status, index = 0, {}
+    if status == 200 and isinstance(index.get("earliest"), dict):
+        for path, data in index["earliest"].items():
+            if (
+                path in paths and isinstance(data, dict) and type(data.get("pr")) is int
+                and data["pr"] > 0 and isinstance(data.get("by"), str)
+            ):
+                found[path] = OpenProofPR(data["pr"], data["by"])
+    for directory in ("proofs", "reductions"):
+        ids = [Path(path).stem for path in paths if path not in found and path.startswith(f"{directory}/")]
+        found.update({
+            f"{directory}/{problem_id}.lean": pr
+            for problem_id, pr in find_pending_proofs(ids, stop=stop, directory=directory).items()
+        })
+    return found
+
+
+def batch_targets(run, jobs):
+    paths = {}
+    for item, entry, signature, digest in jobs:
+        if run.previous(item["id"]).get("dispatch", {}).get("digest") != digest:
+            continue
+        path = entry.get("artifact") or f"proofs/{item['id']}.lean"
+        paths[path] = (item, entry, signature, digest)
+    if not paths:
+        return {}, []
+    if not run.user:
+        run.user = github_account(create_pr=True, stop=run.stop)
+    waiting = batch_pending_prs(run, set(paths) | {f"proofs/{job[0]['id']}.lean" for job in paths.values()})
+    ready, retry = {}, []
+    for path, job in paths.items():
+        item, entry, signature, digest = job
+        problem_id = item["id"]
+        target = f"proofs/{problem_id}.lean"
+        directory, submission = Path(path).parent.name, Path(path).stem
+        entry.pop("reason", None)
+        previous_pr = (
+            open_proof_on_head(submission, entry.get("pr_head"), stop=run.stop, directory=directory)
+            or waiting.get(path)
+            or own_open_proof(run, submission, stop=run.stop, directory=directory)
+        )
+        if previous_pr:
+            mark_open_proof(run, entry, previous_pr)
+        elif path != target and (competing := waiting.get(target) or own_open_proof(run, problem_id, stop=run.stop)):
+            entry.update(pending_pr=competing.url, reason="Ya hay un PR de prueba para este objetivo.")
+        else:
+            entry.pop("pending_pr", None)
+            try:
+                current = public_assignment(run, item, retry_unavailable=True)
+                if current is None:
+                    entry["reason"] = "El objetivo dejó de estar disponible."
+                elif publication_signature(run, item, current) != signature:
+                    entry["reason"] = "El objetivo cambió. El archivo requiere otra verificación."
+                else:
+                    source = (run.folder / "verified" / f"{problem_id}.lean").read_text(encoding="utf-8")
+                    if hashlib.sha256(source.encode()).hexdigest() == digest:
+                        ready[path] = (entry, source, digest)
+                        continue
+                    entry["reason"] = "El archivo guardado cambió. Requiere otra verificación."
+            except (FileNotFoundError, UnicodeError):
+                entry["reason"] = "Falta el archivo verificado o no se puede leer."
+            except (BotError, OSError) as error:
+                entry["reason"] = f"Envío aplazado. {short_message(error)}"
+                run.record(entry)
+                retry.append(job)
+                continue
+        entry.pop("dispatch", None)
+        run.record(entry)
+    return ready, retry
+
+
+def stage_batch(run, files, manifest):
+    if not files:
+        return set()
+    root, stop = run.root, run.stop
+    git(root, "fetch", "--depth=1", "--no-tags", UPSTREAM_GIT, "refs/heads/main", timeout=180, stop=stop)
+    base = git(root, "rev-parse", "FETCH_HEAD", stop=stop).stdout.strip()
+    check_paths = set(files)
+    for entry, _, _ in files.values():
+        check_paths.add(f"proofs/{entry['id']}.lean")
+        check_paths.add(f"reductions/{entry['reduction']}.lean" if entry.get("reduction") else f"statements/{entry['id']}.lean")
+    on_main = {}
+    for row in git(root, "ls-tree", "-z", base, "--", *sorted(check_paths), stop=stop).stdout.split("\0"):
+        if row:
+            info, path = row.split("\t", 1)
+            on_main[path] = info.split()[2]
+    staged, deferred = {}, set()
+    with tempfile.TemporaryDirectory(prefix="batch-", dir=run.folder) as directory:
+        index = dict(os.environ, GIT_INDEX_FILE=str(Path(directory) / "index"))
+        git(root, "read-tree", base, env=index, stop=stop)
+        for path, (entry, source, digest) in files.items():
+            problem_id = entry["id"]
+            reduction = entry.get("reduction")
+            dependency = f"reductions/{reduction}.lean" if reduction else f"statements/{problem_id}.lean"
+            if path in on_main or f"proofs/{problem_id}.lean" in on_main:
+                entry["reason"] = "Ya existe un archivo para este objetivo en main."
+            elif dependency not in on_main and (reduction or (root / dependency).is_file()):
+                entry["reason"] = "Envío en cola hasta que la dependencia esté en main."
+                run.record(entry)
+                deferred.add(problem_id)
+                continue
+            elif reduction and on_main[dependency] != entry.get("reduction_blob"):
+                entry["reason"] = "La reducción requerida cambió. Actualiza el checkout y vuelve a verificar."
+            else:
+                local = git(root, "hash-object", "--no-filters", "--", dependency, stop=stop).stdout.strip() if (root / dependency).is_file() else None
+                if local == on_main.get(dependency):
+                    blob = git(root, "hash-object", "-w", "--stdin", data=source, stop=stop).stdout.strip()
+                    git(root, "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}", env=index, stop=stop)
+                    staged[problem_id] = {"path": path, "digest": digest}
+                    continue
+                entry["reason"] = "La dependencia de este archivo cambió. Actualiza el checkout y vuelve a verificar."
+            entry.pop("dispatch", None)
+            run.record(entry)
+        if not staged:
+            return deferred
+        tree = git(root, "write-tree", env=index, stop=stop).stdout.strip()
+    first = next(iter(files.values()))[0]
+    model = first.get("model") or run.args.model or "unknown"
+    model = short_message(model, 128)
+    owner, owner_id = run.user["login"], run.user["id"]
+    title = f"[batch] {len(staged)} files"
+    body = f"Agent: codex\nModel: {model}\n\nChecked locally with the upstream Lean checker.\n\n"
+    body += "\n".join(f"- `{file['path']}` · {SITE}/p/{quote(problem_id, safe='')}" for problem_id, file in staged.items())
+    commit = git(
+        root, "-c", f"user.name={owner}", "-c", f"user.email={owner_id}+{owner}@users.noreply.github.com",
+        "-c", "commit.gpgsign=false", "commit-tree", tree, "-p", base, "-m", title, stop=stop,
+    ).stdout.strip()
+    git(root, "update-ref", "refs/left-to-solve/pending-batch", commit, stop=stop)
+    batch = {
+        "commit": commit, "head": f"{owner}:left-to-solve/batch-{commit[:24]}",
+        "title": title, "body": body, "files": staged,
+        "base": base, "dependencies": sorted(check_paths),
+    }
+    save_progress(manifest, batch)
+    return deferred
+
+
+def finish_batch(run, manifest, *, recheck=True):
+    batch = json.loads(manifest.read_text(encoding="utf-8"))
+    url = send_batch(run, batch, recheck=recheck)
+    if url is None:
+        manifest.unlink()
+        say("Se volvió a poner el lote en cola porque cambiaron main o los PR de sus objetivos.")
+        return
+    entries = []
+    for problem_id, file in batch["files"].items():
+        entry = run.previous(problem_id)
+        if entry.get("dispatch", {}).get("digest") == file["digest"]:
+            for key in ("dispatch", "pending_pr", "reason"):
+                entry.pop(key, None)
+            entry.update(status="enviado", url=url, pr_head=batch["head"])
+            entries.append(entry)
+    if entries:
+        run.record_many(entries)
+    manifest.unlink()
+    say(f"Lote enviado · {len(batch['files'])} archivo(s) · {url}")
+
+
 class Publisher:
     def __init__(self, run):
         self.run = run
@@ -1546,18 +1780,20 @@ class Publisher:
         self.order = count()
         self.closed = False
         self.durable = getattr(run.args, "cola_envios", False)
+        self.batched = getattr(run.args, "envio_por_lotes", False)
+        self.manifest = run.folder / "pending-batch.json"
 
     def __enter__(self):
         if self.durable:
             self.restore()
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lefttosolve-publisher")
-        self.worker = self.executor.submit(self.work)
+        self.worker = self.executor.submit(self.work_batches if self.batched else self.work)
         return self
 
     def restore(self):
         with self.run.state_lock:
             saved = [entry.copy() for entry in self.run.journal.values() if entry.get("status") == "verificado"]
-        for entry in saved:
+        for entry in sorted(saved, key=lambda entry: entry.get("time", 0)):
             dispatch = entry.get("dispatch")
             problem_id, kind = entry.get("id"), entry.get("kind")
             if not isinstance(dispatch, dict) or not isinstance(problem_id, str) or not PROBLEM_ID.fullmatch(problem_id):
@@ -1576,7 +1812,7 @@ class Publisher:
                 if not match or match[1] != entry.get("reduction"):
                     continue
                 item.update(reduction=match[1], parent=match[1].rsplit(".R", 1)[0])
-            self.submit(item, entry, signature, digest)
+            self.submit(item, entry, signature, digest, when=time.monotonic() - BATCH_WAIT if self.batched else None)
         if self.jobs:
             say(f"Envíos verificados recuperados del disco: {len(self.jobs)}.")
 
@@ -1603,6 +1839,59 @@ class Publisher:
         with self.changed:
             heapq.heappush(self.jobs, (ready_at, next(self.order), retries, (item, entry, signature, digest)))
             self.changed.notify()
+
+    def next_batch(self):
+        with self.changed:
+            while not self.run.stop.is_set():
+                if not self.jobs:
+                    if self.closed:
+                        return []
+                    self.changed.wait()
+                    continue
+                first = self.jobs[0]
+                now = time.monotonic()
+                delay = first[0] - now
+                if delay <= 0:
+                    model = first[3][1].get("model")
+                    ready = sorted(job for job in self.jobs if job[0] <= now and job[3][1].get("model") == model)
+                    if first[2] or self.closed or len(ready) >= BATCH_SIZE or first[0] + BATCH_WAIT <= now:
+                        selected = {job[1] for job in ready[:BATCH_SIZE]}
+                        self.jobs = [job for job in self.jobs if job[1] not in selected]
+                        heapq.heapify(self.jobs)
+                        return [job[3] for job in ready[:BATCH_SIZE]]
+                    delay += BATCH_WAIT
+                self.changed.wait(delay)
+        return []
+
+    def work_batches(self):
+        run = self.run
+        jobs = []
+        while not run.stop.is_set():
+            try:
+                if self.manifest.is_file():
+                    finish_batch(run, self.manifest)
+                if not jobs:
+                    jobs = self.next_batch()
+                    if not jobs:
+                        return
+                with ExitStack() as activity:
+                    for item, entry, _, _ in jobs:
+                        activity.enter_context(run.activity.track(item, entry["account"], publishing=True))
+                        run.activity.phase(item["id"], "Preparando el lote para GitHub")
+                    files, retry = batch_targets(run, jobs)
+                    deferred = stage_batch(run, files, self.manifest)
+                    if self.manifest.is_file():
+                        finish_batch(run, self.manifest, recheck=False)
+                retry.extend(job for job in jobs if job[0]["id"] in deferred)
+                for job in retry:
+                    self.submit(*job, when=time.monotonic() + PUBLICATION_RETRY_DELAY, retries=1)
+                jobs = []
+            except RunStopped:
+                return
+            except (BotError, OSError, ValueError) as error:
+                say(f"Lote pendiente · {short_message(error)}. Reintento en {PUBLICATION_RETRY_DELAY} s.")
+                if run.stop.wait(PUBLICATION_RETRY_DELAY):
+                    return
 
     def work(self):
         while True:
@@ -2856,11 +3145,12 @@ def run_workers(run):
         if getattr(run.args, "dejar_notas", False):
             say("Reserva inicial en Left to Solve y notas al devolver objetivos sin prueba.")
     if late_reservation and not send_only:
-        say("Verificación local antes de reservar.")
+        batched = getattr(run.args, "envio_por_lotes", False)
+        say("Verificación local antes de preparar el lote." if batched else "Verificación local antes de reservar.")
         if run.args.create_pr:
             say("GitHub se comprueba antes del trabajo local y antes de publicar.")
-        if getattr(run.args, "cola_envios", False):
-            say("Los resultados verificados se guardan en una cola persistente de envíos.")
+        if batched:
+            say(f"Cola persistente de envíos por lotes · hasta {BATCH_SIZE} archivos por PR · espera máxima de {BATCH_WAIT // 60} min para agrupar.")
     if run.args.modo_rapido:
         say("Modo rápido solicitado para las sesiones de Codex.")
     with ExitStack() as stack:
@@ -2911,7 +3201,7 @@ def run_workers(run):
             run.discovery_stop.set()
     run.publisher = None
     if send_only:
-        say(f"Pruebas guardadas revisadas en esta ejecución: {attempted}.")
+        say(f"Pruebas antiguas verificadas de nuevo: {attempted}.")
     else:
         say(f"Problemas intentados en esta ejecución: {attempted}.")
     if failed:
@@ -2927,6 +3217,7 @@ def options():
     send = sub.add_parser("enviar-pendientes", help="Revisa y publica únicamente pruebas verificadas del historial.")
     send.set_defaults(
         create_pr=True, reservar_al_verificar=True, incluir_pasos=True, progreso=True,
+        cola_envios=True, envio_por_lotes=True,
         codex_profiles=[None], parallel=1, attempts=0, minutes=0, repairs=0,
         model=None, modo_rapido=False, razonamiento_alto=False,
     )
@@ -2955,7 +3246,7 @@ def options():
     )
     run.add_argument(
         "--cola-envios", action="store_true",
-        help="Guarda los resultados verificados y reintenta sus envíos cuando vuelvan las reservas.",
+        help="Guarda los resultados verificados y los publica por lotes, con reintentos en segundo plano.",
     )
     run.add_argument(
         "--proponer-reducciones", action="store_true",
@@ -3016,6 +3307,7 @@ def options():
             if not args.create_pr or args.enfoque:
                 parser.error("--cola-envios requiere --create-pr y el modo paralelo.")
             args.reservar_al_verificar = True
+            args.envio_por_lotes = True
         if args.proponer_reducciones and not args.cola_envios:
             parser.error("--proponer-reducciones requiere --cola-envios.")
         if not args.enfoque and (args.problema is not None or args.equipo is not None):

@@ -109,7 +109,11 @@ python3 tools/lefttosolve-bot/lefttosolve_bot.py ejecutar \
   --intentos 0 --cola-envios --proponer-reducciones --create-pr --progreso
 ```
 
-Con `--cola-envios`, Codex y Lean trabajan localmente. Tras pasar el verificador, el archivo y sus datos de envío quedan guardados en `.oma/lefttosolve-bot`. El monitor general permite filtrar **En cola de envío**. El publicador reintenta los fallos temporales mientras el bot sigue activo y recupera la cola al volver a iniciarlo con la misma opción y checkout. Antes de abrir un PR comprueba de nuevo el objetivo y los PR abiertos, y espera a que Left to Solve conceda una reserva real. `--dejar-notas` requiere una reserva desde el inicio. En el modo de cola, los avances de los intentos se guardan localmente.
+Con `--cola-envios`, Codex y Lean trabajan localmente. Los archivos verificados quedan en `.oma/lefttosolve-bot` y se publican juntos en un PR `[batch]` al reunir 20 archivos o tras 15 minutos de espera. Al iniciar, el publicador revisa de inmediato la cola que ya estaba guardada en ese checkout. Si GitHub falla, conserva el lote y comprueba su rama antes de reintentar. [Guía de Left to Solve](https://lefttosolve.com/join.txt)
+
+Cada lote comprueba los objetivos, las dependencias en `main` y los PR abiertos antes del envío. Un objetivo que depende de una reducción aún pendiente en `main` espera en cola. La publicación por lotes admite archivos verificados sin reserva individual. El monitor general permite filtrar **En cola de envío** y muestra el mismo enlace para los archivos enviados juntos. Los avances de los intentos se guardan localmente.
+
+Para pasar una ejecución anterior al publicador por lotes, espera a que terminen las verificaciones en curso si quieres conservar esos resultados, detén el proceso con Ctrl+C y vuelve a ejecutar el comando con la versión actualizada y el mismo `--repo`. El publicador recupera las pruebas que ya habían quedado en cola.
 
 `--proponer-reducciones` aparta hasta ocho minutos del presupuesto de Codex para intentar una reducción si la prueba falla y el sitio ofrece un esqueleto válido. El bot guarda solo las reducciones que aprueba Lean. Si el archivo ya existe en `main` o aparece un PR de prueba para ese objetivo, conserva el resultado local y omite el envío duplicado.
 
@@ -133,10 +137,10 @@ Con `--reservar-al-verificar --create-pr`, el bot reencola los envíos aplazados
 
 Antes de reservar para publicar, el bot busca el objetivo en títulos y descripciones de PR abiertos y comprueba el archivo exacto en los cambios. También revisa tus PR abiertos aunque tengan otro título. Si encuentra un PR tuyo, recupera el enlace en el historial. Si GitHub interrumpe una publicación, el bot consulta la rama guardada antes de volver a intentar abrir el PR.
 
-Para revisar y enviar exclusivamente las pruebas verificadas del historial, ejecuta este comando con el checkout libre. El comando lee los ID guardados, vuelve a comprobar las pruebas en Lean y usa la misma cola de envío.
+Para publicar exclusivamente lo guardado, ejecuta este comando con el checkout libre. Recupera los archivos de la cola y vuelve a verificar con Lean las pruebas antiguas que se guardaron sin datos de envío. Publica por lotes.
 
 ```bash
-python3 tools/lefttosolve-bot/lefttosolve_bot.py enviar-pendientes --repo ../oma-trabajo
+python3 tools/lefttosolve-bot/lefttosolve_bot.py enviar-pendientes --repo ../oma-trabajo --max-dificultad 65
 ```
 
 Las rondas completadas guardan sus notas, candidatos y diagnósticos de Lean en `../oma-trabajo/.oma/lefttosolve-bot/avances/<id>/`. Si una sesión se interrumpe con un candidato guardado pendiente de revisión, la siguiente sesión lo comprueba en Lean. Las rondas posteriores reciben un resumen de las vías ya probadas. Usa `--reintentar-con-avances` para volver a incluir objetivos que se cerraron sin una prueba, además de los borradores que ya se reanudan por defecto.
