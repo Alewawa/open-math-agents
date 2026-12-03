@@ -121,6 +121,18 @@ Para pasar una ejecución anterior al publicador por lotes, espera a que termine
 
 `--proponer-reducciones` aparta hasta ocho minutos del presupuesto de Codex para intentar una reducción si la prueba falla y el sitio ofrece un esqueleto válido. El bot guarda solo las reducciones que aprueba Lean. Si el archivo ya existe en `main` o aparece un PR de prueba para ese objetivo, conserva el resultado local y omite el envío duplicado.
 
+### Crear el PR del lote en GitHub
+
+Con `--cola-envios`, puedes sustituir `--create-pr` por `--pr-manual`. El bot sube una rama a tu fork y muestra **Lote listo para crear el PR en GitHub**. Abre el enlace, revisa los archivos y pulsa **Create pull request**. El enlace incluye el título `[batch]` y los datos de la contribución. El bot comprueba periódicamente si el PR ya existe y pasa al siguiente lote cuando GitHub lo confirma. La verificación local puede seguir mientras haces la revisión.
+
+Para recuperar el enlace de una rama ya subida, consulta el lote desde otra terminal.
+
+```bash
+python3 tools/lefttosolve-bot/lefttosolve_bot.py ver-lote --repo ../oma-trabajo
+```
+
+Para preparar únicamente los archivos pendientes en modo manual, ejecuta `enviar-pendientes --pr-manual --repo ../oma-trabajo --max-dificultad 65` con el checkout libre.
+
 ### Reserva tardía sin cola persistente
 
 `--reservar-al-verificar` obtiene el enunciado y el esqueleto desde la ficha pública. Antes de usar Codex o Lean, el bot hace una consulta breve a GitHub y pasa a otro objetivo si encuentra un PR abierto que contiene el archivo exacto. El panel muestra el enlace y conserva cualquier prueba local. Si esa consulta falla, el trabajo local puede continuar con los objetivos sin un PR conocido. Con `--create-pr`, el bot vuelve a comprobar GitHub y solicita la reserva exacta solo si puede publicar. Si GitHub falla durante el envío, la prueba queda guardada. [Guía de Left to Solve](https://lefttosolve.com/join.txt)

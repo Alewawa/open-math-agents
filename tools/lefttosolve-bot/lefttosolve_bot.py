@@ -47,6 +47,7 @@ PUBLICATION_RETRY_DELAY = 60
 MAX_PUBLICATION_RETRIES = 2
 BATCH_SIZE = 20
 BATCH_WAIT = 15 * 60
+BATCH_REVIEW = object()
 OWN_PR_CACHE_SECONDS = 60
 CONSULTATION_SECONDS = 90
 GITHUB_TRANSIENT = re.compile(
@@ -1721,10 +1722,10 @@ def publish_from_disk(run, item, entry, signature, digest):
                 say(f"{problem_id} · etapa de envío {time.monotonic() - started:.1f} s")
 
 
-def batch_pr_on_head(root, batch, *, stop):
+def batch_pr_on_head(root, batch, *, stop, quick=False):
     pulls = gh_json(
         f"repos/{UPSTREAM}/pulls", "--method", "GET",
-        "-f", f"head={batch['head']}", "-f", "base=main", "-f", "state=all", stop=stop,
+        "-f", f"head={batch['head']}", "-f", "base=main", "-f", "state=all", stop=stop, quick=quick,
     )
     if not isinstance(pulls, list):
         raise GitHubUnavailable("GitHub no confirmó los PR de la rama del lote.")
@@ -1747,11 +1748,35 @@ def batch_pr_on_head(root, batch, *, stop):
     return None
 
 
+def batch_review_url(batch):
+    head = quote(batch["head"], safe=":/")
+    compare = f"https://github.com/{UPSTREAM}/compare/main...{head}"
+    params = {"expand": "1", "quick_pull": "1", "title": batch["title"], "body": batch["body"]}
+    url = f"{compare}?{urlencode(params)}"
+    if len(url) <= 6000:
+        return url
+    params["body"] = batch["body"].partition("\n\n")[0]
+    return f"{compare}?{urlencode(params)}"
+
+
+def batch_fork_ref(batch):
+    owner, _, branch = batch["head"].partition(":")
+    return f"https://github.com/{owner}/open-math-agents.git", f"refs/heads/{branch}"
+
+
+def batch_branch_ready(root, batch, *, stop):
+    fork, ref = batch_fork_ref(batch)
+    remote = git(root, "ls-remote", "--refs", fork, ref, stop=stop).stdout.split()
+    if remote and remote[0] != batch["commit"]:
+        raise BotError(f"La rama {batch['head']} tiene otro contenido.")
+    return bool(remote)
+
+
 def send_batch(run, batch, *, recheck):
     stop = run.stop
     if url := batch_pr_on_head(run.root, batch, stop=stop):
         return url
-    owner, _, branch = batch["head"].partition(":")
+    owner = batch["head"].partition(":")[0]
     if not run.user:
         run.user = github_account(create_pr=True, stop=stop)
     if run.user["login"].casefold() != owner.casefold():
@@ -1764,16 +1789,14 @@ def send_batch(run, batch, *, recheck):
         paths.update(f"proofs/{problem_id}.lean" for problem_id in batch["files"])
         if changed.stdout or any(batch_pending_prs(run, paths)):
             return None
-    fork = f"https://github.com/{owner}/open-math-agents.git"
-    ref = f"refs/heads/{branch}"
-    remote = git(run.root, "ls-remote", "--refs", fork, ref, stop=stop).stdout.split()
-    if remote and remote[0] != batch["commit"]:
-        raise BotError(f"La rama {batch['head']} tiene otro contenido.")
-    if not remote:
+    if not batch_branch_ready(run.root, batch, stop=stop):
+        fork, ref = batch_fork_ref(batch)
         git(
             run.root, "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
             "push", fork, f"{batch['commit']}:{ref}", timeout=120, stop=stop,
         )
+    if getattr(run.args, "pr_manual", False):
+        return BATCH_REVIEW
     result = command([
         "gh", "pr", "create", "--repo", UPSTREAM, "--base", "main", "--head", batch["head"],
         "--title", batch["title"], "--body", batch["body"],
@@ -2033,11 +2056,21 @@ def stage_batch(run, files, manifest):
 
 def finish_batch(run, manifest, *, recheck=True):
     batch = json.loads(manifest.read_text(encoding="utf-8"))
-    url = send_batch(run, batch, recheck=recheck)
+    if getattr(run.args, "pr_manual", False) and batch.get("review_ready"):
+        url = batch_pr_on_head(run.root, batch, stop=run.stop)
+        if url is None:
+            return False
+    else:
+        url = send_batch(run, batch, recheck=recheck)
+    if url is BATCH_REVIEW:
+        batch["review_ready"] = True
+        save_progress(manifest, batch)
+        say(f"Lote listo para crear el PR en GitHub · {batch_review_url(batch)}")
+        return False
     if url is None:
         manifest.unlink()
         say("Se volvió a poner el lote en cola para revisar main y los PR de sus objetivos.")
-        return
+        return True
     entries = []
     for problem_id, file in batch["files"].items():
         entry = run.previous(problem_id)
@@ -2050,6 +2083,24 @@ def finish_batch(run, manifest, *, recheck=True):
         run.record_many(entries)
     manifest.unlink()
     say(f"Lote enviado · {len(batch['files'])} archivo(s) · {url}")
+    return True
+
+
+def show_batch(root, folder):
+    manifest = folder / "pending-batch.json"
+    try:
+        batch = json.loads(manifest.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        say("Todavía no hay un lote preparado para abrir en GitHub.")
+        return
+    with suppress(GitHubUnavailable):
+        if url := batch_pr_on_head(root, batch, stop=None, quick=True):
+            say(f"El lote ya tiene un PR · {url}")
+            return
+    if batch_branch_ready(root, batch, stop=None):
+        say(batch_review_url(batch))
+    else:
+        say("El lote está guardado. Su rama todavía está pendiente de subirse a GitHub.")
 
 
 class Publisher:
@@ -2148,8 +2199,9 @@ class Publisher:
         jobs = []
         while not run.stop.is_set():
             try:
-                if self.manifest.is_file():
-                    finish_batch(run, self.manifest)
+                if self.manifest.is_file() and not finish_batch(run, self.manifest):
+                    run.stop.wait(PUBLICATION_RETRY_DELAY)
+                    continue
                 if not jobs:
                     jobs = self.next_batch()
                     if not jobs:
@@ -3495,6 +3547,7 @@ def options():
     listing.add_argument("--cantidad", type=int, default=10)
     run = sub.add_parser("ejecutar", help="Intenta, verifica y publica pruebas de Lean.")
     send = sub.add_parser("enviar-pendientes", help="Revisa y publica únicamente pruebas verificadas del historial.")
+    review = sub.add_parser("ver-lote", help="Muestra el enlace de GitHub si la rama del lote ya está subida.")
     send.set_defaults(
         create_pr=True, reservar_al_verificar=True, incluir_pasos=True, progreso=True,
         cola_envios=True, envio_por_lotes=True,
@@ -3519,7 +3572,10 @@ def options():
         "--reparaciones", dest="repairs", type=int, default=2,
         help="Máximo de rondas adicionales para probar otra estrategia o corregir el candidato.",
     )
-    run.add_argument("--create-pr", action="store_true", help="Publica automáticamente cada prueba verificada.")
+    publication = run.add_mutually_exclusive_group()
+    publication.add_argument("--create-pr", action="store_true", help="Publica automáticamente cada prueba verificada.")
+    for action in (publication, send):
+        action.add_argument("--pr-manual", action="store_true", help="Sube la rama del lote para que abras el PR en GitHub.")
     run.add_argument(
         "--reservar-al-verificar", action="store_true",
         help="Busca y verifica localmente. Con --create-pr, reserva solo al tener una prueba verificada.",
@@ -3565,7 +3621,7 @@ def options():
         "--perfil-codex", dest="codex_profiles", type=Path, action="append", metavar="RUTA",
         help="Carpeta de una sesión de Codex. Puedes indicar hasta dos perfiles.",
     )
-    for action in (run, send, panel, focus_panel, sub.add_parser("estado", help="Consulta el historial y el estado de los PR.")):
+    for action in (run, send, review, panel, focus_panel, sub.add_parser("estado", help="Consulta el historial y el estado de los PR.")):
         action.add_argument("--repo", type=Path, default=Path.cwd(), help="Checkout de Open Math Agents con Lean preparado.")
     for action in (listing, run, send):
         action.add_argument("--max-dificultad", dest="max_difficulty", type=int, default=60,
@@ -3583,9 +3639,13 @@ def options():
     ):
         parser.error("Revisa el nombre del modelo y los límites de ejecución.")
     if args.action == "ejecutar":
+        if args.pr_manual:
+            if not args.cola_envios:
+                parser.error("--pr-manual requiere --cola-envios.")
+            args.create_pr = True
         if args.cola_envios:
             if not args.create_pr or args.enfoque:
-                parser.error("--cola-envios requiere --create-pr y el modo paralelo.")
+                parser.error("--cola-envios requiere el modo paralelo y --create-pr o --pr-manual.")
             args.reservar_al_verificar = True
             args.envio_por_lotes = True
         if args.proponer_reducciones and not args.cola_envios:
@@ -3625,6 +3685,9 @@ def main():
         return
     root = args.repo.resolve()
     folder = root / ".oma" / "lefttosolve-bot"
+    if args.action == "ver-lote":
+        show_batch(root, folder)
+        return
     if args.action in ("panel", "panel-enfoque"):
         if not root.is_dir():
             raise BotError("Indica la carpeta del checkout del bot con --repo.")
