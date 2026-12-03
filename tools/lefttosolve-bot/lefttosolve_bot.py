@@ -2721,7 +2721,7 @@ def submit_site_batch(run, files, key):
         entry = files[name][0].copy()
         for field_name in ("dispatch", "pending_pr", "pr_head"):
             entry.pop(field_name, None)
-        entry.update(status=outcome, url=receipt_url, reason=reason, channel="site")
+        entry.update(status=outcome, url=receipt_url, reason=reason, channel="site", submission_path=name)
         entries.append(entry)
     if entries:
         run.record_many(entries)
@@ -3041,7 +3041,8 @@ def retain_verified(run, entry, source, signature, publication_target, checked_r
     entry.pop("reason", None)
     entry.pop("draft", None)
     entry.pop("unfinished", None)
-    entry.update(status="verificado", target=signature, proof=str(proof_path))
+    entry.update(status="verificado", target=signature, proof=str(proof_path),
+                 submission_path=artifact or f"proofs/{entry['id']}.lean")
     if artifact:
         entry["artifact"] = artifact
     if checked_reduction is not None:

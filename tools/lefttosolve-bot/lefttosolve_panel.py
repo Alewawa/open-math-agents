@@ -1,9 +1,11 @@
 """Read-only local monitor for the bot's progress and journal."""
 from contextlib import contextmanager
 import fcntl
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import threading
 import time
 from urllib.parse import parse_qs, urlsplit
@@ -185,6 +187,42 @@ def bot_has_lock(path):
     return False
 
 
+@lru_cache(maxsize=1024)
+def legacy_file_path(file, modified):
+    try:
+        source = file.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+    problem_id = file.stem
+    stem = re.sub(r"[^A-Za-z0-9]", "_", problem_id)
+    reduction = r"OMA\.R_" + re.escape(stem) + r"_R([1-9][0-9]?)"
+    namespaces = re.findall(rf"^\s*namespace\s+{reduction}\s*$", source, re.M)
+    if len(namespaces) == 1 and re.search(r"^\s*theorem\s+main\s*:", source, re.M):
+        return f"reductions/{problem_id}.R{namespaces[0]}.lean"
+    if not namespaces and re.search(r"^\s*theorem\s+OMA\.(?:solution|disproof)\s*:", source, re.M):
+        return f"proofs/{problem_id}.lean"
+    return None
+
+
+def submission_file_path(folder, entry):
+    problem_id = entry.get("id")
+    if not isinstance(problem_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.'-]{0,239}", problem_id):
+        return None
+    proof = f"proofs/{problem_id}.lean"
+    reduction = rf"reductions/{re.escape(problem_id)}\.R[1-9][0-9]?\.lean"
+    for path in (entry.get("submission_path"), entry.get("artifact")):
+        if isinstance(path, str) and (path == proof or re.fullmatch(reduction, path)):
+            return path
+    if entry.get("status") not in ("verificado", "enviado") and not entry.get("proof"):
+        return None
+    file = folder / "verified" / f"{problem_id}.lean"
+    try:
+        modified = file.stat().st_mtime_ns
+    except OSError:
+        return None
+    return legacy_file_path(file, modified)
+
+
 def snapshot(folder):
     activity = read_state(folder / "activity.json")
     history = read_state(folder / "state.json")
@@ -195,11 +233,14 @@ def snapshot(folder):
         "status", "reason", "summary", "source", "url", "pending_pr", "desk_note", "artifact", "channel",
     )
     activity["active"] = list(activity.get("active", {}).values())
-    activity["history"] = [
-        {field: entry[field] for field in fields if field in entry}
-        | ({"queued": True} if entry.get("status") == "verificado" and isinstance(entry.get("dispatch"), dict) else {})
-        for entry in history.values()
-    ]
+    activity["history"] = []
+    for entry in history.values():
+        row = {field: entry[field] for field in fields if field in entry}
+        if entry.get("status") == "verificado" and isinstance(entry.get("dispatch"), dict):
+            row["queued"] = True
+        if path := submission_file_path(folder, entry):
+            row["submission_path"] = path
+        activity["history"].append(row)
     activity["next_problem"] = focus_selection(folder)
     return activity
 

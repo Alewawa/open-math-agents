@@ -48,18 +48,26 @@ function link(url, label, className, host) {
   }
 }
 
+function submissionPath(item) {
+  const path = item.submission_path ?? item.artifact;
+  return typeof path === "string" ? path : "";
+}
+
 function submissionType(item) {
-  if (typeof item.artifact === "string" && item.artifact.startsWith("reductions/")) return "reduction";
-  if (item.queued || ["verificado", "enviado"].includes(item.status)) return "proof";
+  const path = submissionPath(item);
+  if (path.startsWith("reductions/")) return "reduction";
+  if (path.startsWith("proofs/")) return "proof";
   return "";
 }
 
-function problemCell(item, type) {
+function problemCell(item, submission) {
   const cell = element("td", "problem-cell");
   const url = "https://lefttosolve.com/p/" + encodeURIComponent(item.id);
   cell.append(link(url, item.id, "problem"));
   const metadata = [];
+  const type = submission ? submissionType(submission) : "";
   if (type) metadata.push(type === "reduction" ? "Reducción" : "Prueba");
+  else if (submission && ["verificado", "enviado"].includes(submission.status)) metadata.push("Tipo por confirmar");
   if (item.kind === "step") metadata.push("Paso de reducción");
   if (Number.isFinite(item.difficulty)) metadata.push(item.difficulty + "/100");
   if (Number.isFinite(item.points)) metadata.push(item.points + " pt");
@@ -103,7 +111,7 @@ function renderActive(items, running, recorded) {
     const time = element("td", "nowrap");
     time.dataset.timer = String(item.time);
     const previous = item.publishing ? recorded.get(item.id) : null;
-    row.append(problemCell(item, previous ? submissionType(previous) : ""), phase,
+    row.append(problemCell(item, previous), phase,
       element("td", "nowrap", "Cuenta " + item.account), time);
     return row;
   });
@@ -122,10 +130,12 @@ function updateTimers() {
 
 function detailsFor(item) {
   const reference = link(item.source, "Fuente publicada");
-  if (!item.reason && !item.summary && !reference && !item.desk_note) return null;
+  const path = submissionPath(item);
+  if (!item.reason && !item.summary && !reference && !item.desk_note && !path) return null;
   const details = element("details");
   details.dataset.problem = item.id;
   const content = element("div", "details-content");
+  if (path) content.append(element("p", "", path));
   if (item.reason) content.append(element("p", "", item.reason));
   if (item.summary && item.summary !== item.reason) content.append(element("p", "", item.summary));
   if (reference) content.append(reference);
@@ -146,7 +156,8 @@ function renderHistory() {
   const matching = history.filter(item => {
     const matchesStatus = status === "en-cola" ? item.queued
       : status === "pr-pendiente" ? Boolean(item.pending_pr) : item.status === status;
-    return (!query || item.id.toLowerCase().includes(query)) && (!status || matchesStatus)
+    const matchesQuery = !query || item.id.toLowerCase().includes(query) || submissionPath(item).toLowerCase().includes(query);
+    return matchesQuery && (!status || matchesStatus)
       && (!type || submissionType(item) === type);
   });
   const opened = new Set(
@@ -177,7 +188,7 @@ function renderHistory() {
     }
     const timestamp = item.updated_at || item.time;
     const date = Number.isFinite(timestamp) ? dateFormat.format(timestamp * 1000) : "–";
-    row.append(problemCell(item, submissionType(item)), result, element("td", "nowrap", date));
+    row.append(problemCell(item, item), result, element("td", "nowrap", date));
     return row;
   });
   elements["history-items"].replaceChildren(...(rows.length ? rows : [
