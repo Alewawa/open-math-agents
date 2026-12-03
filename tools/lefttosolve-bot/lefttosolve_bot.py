@@ -49,6 +49,7 @@ BATCH_SIZE = 20
 BATCH_WAIT = 15 * 60
 BATCH_PR_WORKERS = 4
 BATCH_PR_CHECK_SECONDS = 75
+FORK_PR_GROUPS = 3
 BATCH_REVIEW = object()
 OWN_PR_CACHE_SECONDS = 60
 CONSULTATION_SECONDS = 90
@@ -1911,13 +1912,39 @@ def local_pr_paths(root, revision, paths, *, stop):
     return paths.intersection(result.stdout.split("\0"))
 
 
+def fetch_pr_scopes(cache, fork, revisions, paths, *, stop, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return {}
+    references = [f"+{revision}:refs/heads/pr-{number}" for number, revision in sorted(revisions.items())]
+    try:
+        if not (cache / "HEAD").is_file():
+            cache.mkdir(parents=True, exist_ok=True)
+            git(cache, "init", "--bare", "--quiet", stop=stop)
+        git(
+            cache, "fetch", "--quiet", "--no-tags", "--depth=1", "--filter=blob:none",
+            f"https://github.com/{fork}.git", *references, timeout=min(30, remaining), stop=stop,
+        )
+    except (BotError, OSError) as error:
+        say(f"GitHub · lectura de {len(revisions)} PR del fork aplazada. {short_message(error)}")
+    scopes = {}
+    if (cache / "HEAD").is_file():
+        for number, revision in revisions.items():
+            if time.monotonic() >= deadline:
+                break
+            matches = local_pr_paths(cache, revision, paths, stop=stop)
+            if matches is not None:
+                scopes[number] = matches
+    return scopes
+
+
 def own_pr_scopes(run, owner, numbers, paths, *, deadline):
     """Acota las rutas posibles con los árboles de los commits de tus PR abiertos."""
     stop = run.stop
     fork = f"{owner}/open-math-agents"
     heads = live_pr_heads(numbers, stop=stop, deadline=deadline)
-    scopes, missing, references = {}, {}, set()
-    cache = run.folder / "pr-objetos"
+    scopes, missing = {}, {}
+    repo = run.folder / "pr-objetos"
     for number, pr in heads.items():
         if time.monotonic() >= deadline:
             break
@@ -1932,7 +1959,10 @@ def own_pr_scopes(run, owner, numbers, paths, *, deadline):
             or not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision)
         ):
             continue
+        cache = repo / f"grupo-{number % FORK_PR_GROUPS}"
         matches = local_pr_paths(run.root, revision, paths, stop=stop)
+        if matches is None and (repo / "HEAD").is_file():
+            matches = local_pr_paths(repo, revision, paths, stop=stop)
         if matches is None and (cache / "HEAD").is_file():
             matches = local_pr_paths(cache, revision, paths, stop=stop)
         if matches is not None:
@@ -1941,28 +1971,17 @@ def own_pr_scopes(run, owner, numbers, paths, *, deadline):
         repository = pr.get("headRepository")
         name = repository.get("nameWithOwner") if isinstance(repository, dict) else None
         if isinstance(name, str) and name.casefold() == fork.casefold():
-            references.add(f"+{revision}:refs/heads/pr-{number}")
-            missing[number] = revision
-    # Una sola lectura de Git para las ramas que falten. El repo temporal nunca modifica el checkout de Lean.
-    if missing and (remaining := deadline - time.monotonic()) > 0:
+            missing.setdefault(cache, {})[number] = revision
+    # Cada grupo tiene su propio repositorio Git. Una lectura lenta no impide reutilizar los demás.
+    if missing and time.monotonic() < deadline:
         run.activity.publication_phase("Leyendo las ramas de tus PR en el fork")
-        try:
-            if not (cache / "HEAD").is_file():
-                cache.mkdir(exist_ok=True)
-                git(cache, "init", "--bare", "--quiet", stop=stop)
-            git(
-                cache, "fetch", "--quiet", "--no-tags", "--depth=1", "--filter=blob:none",
-                f"https://github.com/{fork}.git", *sorted(references), timeout=min(28, remaining), stop=stop,
-            )
-        except (BotError, OSError) as error:
-            say(f"GitHub · lectura del fork aplazada. {short_message(error)}")
-        if (cache / "HEAD").is_file():
-            for number, revision in missing.items():
-                if time.monotonic() >= deadline:
-                    break
-                matches = local_pr_paths(cache, revision, paths, stop=stop)
-                if matches is not None:
-                    scopes[number] = matches
+        with ThreadPoolExecutor(max_workers=FORK_PR_GROUPS, thread_name_prefix="lefttosolve-fork") as pool:
+            reads = [
+                pool.submit(fetch_pr_scopes, cache, fork, revisions, paths, stop=stop, deadline=deadline)
+                for cache, revisions in missing.items()
+            ]
+            for finished in as_completed(reads):
+                scopes.update(finished.result())
     return scopes
 
 
