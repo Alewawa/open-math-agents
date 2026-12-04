@@ -304,7 +304,10 @@ function render(data) {
   const session = [data.model, data.high ? "Razonamiento alto" : "", data.fast ? "Modo rápido" : ""].filter(Boolean);
   elements["session-info"].textContent = session.join(" · ") || "Esperando datos de la ejecución local.";
   elements["active-count"].textContent = solving.length;
-  elements["capacity-note"].textContent = data.capacity ? "De " + data.capacity + " objetivos simultáneos" : "Objetivos simultáneos";
+  const configured = data.account_control?.agents;
+  elements["capacity-note"].textContent = data.capacity < configured
+    ? data.capacity + " disponibles de " + configured + " solicitados"
+    : data.capacity ? "De " + data.capacity + " objetivos simultáneos" : "Objetivos simultáneos";
   elements["verified-count"].textContent = data.history.filter(item => ["verificado", "enviado"].includes(item.status)).length;
   elements["submitted-count"].textContent = data.history.filter(item => item.status === "enviado").length;
   elements["skipped-count"].textContent = data.history.filter(item => item.status === "omitido").length;

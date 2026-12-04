@@ -87,6 +87,8 @@ python3 tools/lefttosolve-bot/lefttosolve_bot.py ejecutar \
 
 En el monitor general, **Agentes en paralelo** permite elegir entre 10 y 100 intentos simultáneos. En **Cuentas de Codex** puedes asignarlos a una cuenta o repartirlos entre ambas. Si la cantidad es impar, la Cuenta 1 recibe el puesto adicional. Pulsa **Aplicar** para guardar la cantidad y el reparto. Aparece en el modo paralelo de verificación local, incluido `--enviar-api` con su configuración habitual. Las cuentas se numeran según el orden de `--perfil-codex`. Los intentos en curso terminan con la cuenta que los inició y los nuevos usan el límite y la distribución elegidos. La selección se guarda para próximos arranques con los mismos perfiles en el mismo orden.
 
+Al iniciar, el bot intenta subir su límite de archivos abiertos cuando el sistema lo permite. Si el límite obliga a reducir el paralelismo, el monitor muestra la capacidad disponible junto a la cantidad solicitada. Ante un `Too many open files`, la ejecución paralela aplaza nuevos intentos y continúa con menos puestos.
+
 ### Diez pasos pequeños con notas en Left to Solve
 
 ```bash

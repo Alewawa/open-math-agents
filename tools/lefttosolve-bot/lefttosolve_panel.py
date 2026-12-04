@@ -105,17 +105,26 @@ class Activity:
                     item.update(phase=phase, phase_time=now)
                 self.save()
 
-    def account_allocation(self, choice, agents, paused):
+    def account_allocation(self, choice, agents, paused, *, worker_cap=None):
         with self.lock:
             control = self.data["account_control"]
-            if control["choice"] == choice and control["agents"] == agents and control["paused"] == paused:
+            choices = account_distributions(self.data["accounts"], agents)
+            capacity = sum(limit for account, limit in enumerate(choices[choice], 1) if account not in paused)
+            if worker_cap is not None:
+                capacity = min(capacity, worker_cap)
+            if ((control["choice"], control["agents"], control["paused"], self.data["capacity"])
+                    == (choice, agents, paused, capacity)):
                 return
-            control.update(choice=choice, agents=agents, paused=paused,
-                           choices=account_distributions(self.data["accounts"], agents))
-            self.data["capacity"] = sum(
-                limit for account, limit in enumerate(control["choices"][choice], 1) if account not in paused
-            )
-            self.save()
+            previous = control.copy()
+            previous_capacity = self.data["capacity"]
+            control.update(choice=choice, agents=agents, paused=paused, choices=choices)
+            self.data["capacity"] = capacity
+            try:
+                self.save()
+            except OSError:
+                control.update(previous)
+                self.data["capacity"] = previous_capacity
+                raise
 
     def focus_update(self, **changes):
         with self.lock:

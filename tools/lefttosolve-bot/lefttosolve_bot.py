@@ -8,6 +8,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import errno
 import fcntl
 import hashlib
 import heapq
@@ -17,6 +18,7 @@ from itertools import chain, count, islice
 from math import inf
 from pathlib import Path
 import re
+import resource
 import secrets
 import signal
 import subprocess
@@ -39,6 +41,8 @@ FOCUS_RETRY_DELAY = 30
 MAX_PARALLEL = 5
 MAX_LOCAL_PARALLEL = 10
 MAX_PROFILES = 2
+DESCRIPTOR_LIMIT = 4096
+DESCRIPTOR_ERRORS = {errno.EMFILE, errno.ENFILE}
 FILE_CREDENTIALS = 'cli_auth_credentials_store="file"'
 SITE_RETRY_DELAYS = (3, 10, 25)
 SITE_TRANSIENT_CURL = {5, 6, 7, 16, 18, 28, 35, 52, 55, 56, 92}
@@ -315,6 +319,28 @@ def command(args, cwd=None, *, data=None, env=None, timeout=60, check=True, stop
         detail = (stderr or stdout).strip()[-1200:]
         raise BotError(f"{' '.join(args[:2])} falló. {detail}")
     return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+
+
+def raise_descriptor_limit():
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft == resource.RLIM_INFINITY or soft >= DESCRIPTOR_LIMIT:
+        return
+    for target in (DESCRIPTOR_LIMIT, 1024):
+        if hard != resource.RLIM_INFINITY:
+            target = min(target, hard)
+        if target <= soft:
+            break
+        with suppress(OSError, ValueError):
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+            break
+
+
+def descriptor_worker_capacity(limit, maximum):
+    if limit == resource.RLIM_INFINITY:
+        return maximum
+    # Cada proceso puede abrir las tuberías de stdout y stderr, y una entrada temporal.
+    # Reserva espacio también para arrancar procesos y para el catálogo, Lean y el publicador.
+    return max(1, min(maximum, (limit - 48) // 6))
 
 
 class RequestSpacing:
@@ -4281,9 +4307,14 @@ def run_workers(run):
     capacity = sum(limits)
     control = run.activity.data.get("account_control")
     pool_size = control["max_agents"] if control else capacity
+    soft_limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    descriptor_capacity = descriptor_worker_capacity(soft_limit, pool_size)
+    if descriptor_capacity < pool_size:
+        say(f"Límite de archivos abiertos: {soft_limit} · hasta {descriptor_capacity} objetivos simultáneos.")
     limit = run.args.attempts
     failed = set()
     queued = checked_candidates(run)
+    discovered = set()
     ready = deque()
     active = {}
     searching = None
@@ -4319,25 +4350,45 @@ def run_workers(run):
         pool = stack.enter_context(ThreadPoolExecutor(max_workers=pool_size))
         try:
             while True:
+                descriptor_pressure = False
                 if searching is not None and searching.done():
-                    item = searching.result()
-                    searching = None
-                    if item is None:
-                        exhausted = True
+                    try:
+                        item = searching.result()
+                    except OSError as error:
+                        if error.errno not in DESCRIPTOR_ERRORS:
+                            raise
+                        queued = checked_candidates(run)
+                        descriptor_pressure = True
                     else:
-                        ready.append(item)
+                        if item is None:
+                            exhausted = True
+                        elif item["id"] not in discovered:
+                            discovered.add(item["id"])
+                            ready.append(item)
+                    searching = None
+                if descriptor_pressure:
+                    descriptor_capacity = pause_for_descriptors(run, descriptor_capacity, len(active))
+                    descriptor_pressure = False
                 if control:
                     choice, agents = selected_accounts(run.folder, control)
-                    run.activity.account_allocation(choice, agents, sorted(index + 1 for index in failed))
+                    try:
+                        run.activity.account_allocation(choice, agents, sorted(index + 1 for index in failed),
+                                                        worker_cap=descriptor_capacity)
+                    except OSError as error:
+                        if error.errno not in DESCRIPTOR_ERRORS:
+                            raise
+                        descriptor_capacity = pause_for_descriptors(run, descriptor_capacity, len(active))
+                        continue
                     limits = control["choices"][choice]
-                capacity = sum(slots for index, slots in enumerate(limits) if index not in failed)
+                capacity = min(descriptor_capacity, sum(slots for index, slots in enumerate(limits) if index not in failed))
                 while ready and len(active) < capacity and (not limit or attempted + len(active) < limit):
                     account = next((index for index in order if index not in failed and in_use[index] < limits[index]), None)
                     if account is None:
                         break
                     order.remove(account)
                     order.append(account)
-                    active[pool.submit(tracked_attempt, run, ready.popleft(), profiles[account])] = account
+                    item = ready.popleft()
+                    active[pool.submit(tracked_attempt, run, item, profiles[account])] = account, item
                     in_use[account] += 1
                 if not active and ((limit and attempted >= limit) or (exhausted and not ready)):
                     break
@@ -4356,7 +4407,7 @@ def run_workers(run):
                 done, _ = wait(waiting, timeout=1 if control else None, return_when=FIRST_COMPLETED)
                 done.discard(searching)
                 for task in done:
-                    account = active.pop(task)
+                    account, item = active.pop(task)
                     in_use[account] -= 1
                     try:
                         attempted += task.result()
@@ -4364,6 +4415,14 @@ def run_workers(run):
                         if account not in failed:
                             failed.add(account)
                             say(f"Cuenta {account + 1} pausada. {error}")
+                    except OSError as error:
+                        if error.errno not in DESCRIPTOR_ERRORS:
+                            raise
+                        if should_attempt(run, item["id"]):
+                            ready.appendleft(item)
+                        descriptor_pressure = True
+                if descriptor_pressure:
+                    descriptor_capacity = pause_for_descriptors(run, descriptor_capacity, len(active))
         except BaseException:
             run.stop.set()
             raise
@@ -4376,6 +4435,14 @@ def run_workers(run):
         say(f"Problemas intentados en esta ejecución: {attempted}.")
     if failed:
         raise BotError(f"Codex presentó un error en {len(failed)} cuenta(s). Revisa los mensajes anteriores.")
+
+
+def pause_for_descriptors(run, ceiling, active):
+    ceiling = max(1, min(ceiling - 1, (active or ceiling) * 3 // 4))
+    say(f"Límite de archivos abiertos alcanzado · pausando nuevas tareas · nuevo máximo {ceiling} objetivos.")
+    if run.stop.wait(3):
+        raise RunStopped
+    return ceiling
 
 
 def options():
@@ -4538,6 +4605,8 @@ def options():
 
 def main():
     args = options()
+    if args.action == "ejecutar":
+        raise_descriptor_limit()
     site = Site()
     if args.action == "listar":
         for item in islice(candidates(site, args.max_difficulty), args.cantidad):
