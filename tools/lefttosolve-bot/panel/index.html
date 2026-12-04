@@ -54,13 +54,18 @@
         <h2 id="active-title">Problemas en curso</h2>
         <span class="section-note" id="account-note"></span>
       </div>
-      <div class="account-controls" id="account-controls" hidden>
+      <form class="account-controls" id="account-controls" hidden>
+        <label class="field">
+          <span>Agentes en paralelo</span>
+          <input id="account-agents" type="number" min="10" max="100" step="1" required>
+        </label>
         <label class="field">
           <span>Cuentas de Codex</span>
           <span class="select-wrap"><select id="account-choice"></select></span>
         </label>
+        <button type="submit" id="account-apply">Aplicar</button>
         <p class="section-note" id="account-message" role="status"></p>
-      </div>
+      </form>
       <div class="table-wrap">
         <table>
           <thead>

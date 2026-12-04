@@ -3,7 +3,7 @@
 const elements = Object.fromEntries([
   "connection", "session-info", "active-count", "capacity-note", "verified-count",
   "submitted-count", "skipped-count", "account-note", "active-items", "history-items",
-  "account-controls", "account-choice", "account-message",
+  "account-controls", "account-agents", "account-choice", "account-apply", "account-message",
   "search", "status-filter", "type-filter", "history-footer", "history-count", "more",
 ].map(id => [id, document.getElementById(id)]));
 
@@ -21,15 +21,14 @@ let limit = pageSize;
 let history = [];
 let signature = "";
 let accountSession = null;
-let accountChoice = "";
 let accountOptions = "";
 let accountRequest = null;
+let accountEditing = false;
 
 const accountLabels = {
-  inicio: "Configuración del comando",
-  repartir: "5 por cuenta",
-  "cuenta-1": "10 con Cuenta 1",
-  "cuenta-2": "10 con Cuenta 2",
+  repartir: "Mitad por cuenta",
+  "cuenta-1": "Todos con Cuenta 1",
+  "cuenta-2": "Todos con Cuenta 2",
 };
 
 function element(tag, className, text) {
@@ -214,27 +213,35 @@ function renderHistory() {
 function renderAccounts(data, solving) {
   const control = data.account_control;
   const selector = elements["account-choice"];
-  const session = data.running && control ? data.started_at : null;
+  const agents = elements["account-agents"];
+  const session = data.running && control?.max_agents ? data.started_at : null;
   elements["account-controls"].hidden = session === null;
   if (accountSession !== session) {
     accountSession = session;
     accountRequest = null;
+    accountEditing = false;
     elements["account-message"].textContent = "";
   }
   if (session !== null) {
+    agents.min = control.min_agents;
+    agents.max = control.max_agents;
     const optionKey = JSON.stringify([control.choices, control.paused]);
     if (optionKey !== accountOptions) {
+      const current = selector.value;
       selector.replaceChildren(...Object.entries(control.choices).map(([choice, limits]) => {
         const option = element("option", "", accountLabels[choice]);
         option.value = choice;
         option.disabled = !limits.some((limit, index) => limit && !control.paused.includes(index + 1));
         return option;
       }));
+      if (accountEditing && Object.hasOwn(control.choices, current)) selector.value = current;
       accountOptions = optionKey;
     }
-    accountChoice = control.choice;
-    selector.value = accountRequest?.choice ?? accountChoice;
-    selector.disabled = Boolean(accountRequest);
+    if (!accountEditing) {
+      selector.value = control.choice;
+      agents.value = Math.max(control.min_agents, control.agents);
+    }
+    setAccountControlsDisabled(Boolean(accountRequest));
   }
   const limits = control?.choices[control.choice];
   elements["account-note"].textContent = Array.from({ length: data.accounts || 0 }, (_, index) => {
@@ -248,14 +255,22 @@ function renderAccounts(data, solving) {
   }).join("  /  ");
 }
 
-async function changeAccounts() {
-  const selector = elements["account-choice"];
-  if (accountSession === null || accountRequest || selector.value === accountChoice) return;
-  const request = { session: accountSession, choice: selector.value };
+function setAccountControlsDisabled(disabled) {
+  for (const id of ["account-agents", "account-choice", "account-apply"]) elements[id].disabled = disabled;
+}
+
+async function changeAccounts(event) {
+  event.preventDefault();
+  if (accountSession === null || accountRequest) return;
+  const request = {
+    session: accountSession, choice: elements["account-choice"].value,
+    agents: elements["account-agents"].valueAsNumber,
+  };
   accountRequest = request;
-  selector.disabled = true;
+  accountEditing = true;
+  setAccountControlsDisabled(true);
   const message = elements["account-message"];
-  message.textContent = "Aplicando la distribución…";
+  message.textContent = "Aplicando la configuración…";
   try {
     const response = await fetch("/api/cuentas-codex", {
       method: "POST", headers: { "Content-Type": "application/json" },
@@ -266,17 +281,16 @@ async function changeAccounts() {
       throw new Error(result.error || "El panel no pudo guardar la distribución.");
     }
     if (accountRequest === request) {
-      accountRequest = null;
-      accountChoice = request.choice;
-      selector.disabled = false;
-      message.textContent = "Distribución guardada para los próximos intentos.";
+      accountEditing = false;
+      message.textContent = "Configuración guardada para los próximos intentos.";
     }
   } catch (error) {
-    if (accountRequest !== request) return;
-    accountRequest = null;
-    selector.value = accountChoice;
-    selector.disabled = false;
-    message.textContent = error.message || "El panel no pudo guardar la distribución.";
+    if (accountRequest === request) message.textContent = error.message || "El panel no pudo guardar la configuración.";
+  } finally {
+    if (accountRequest === request) {
+      accountRequest = null;
+      setAccountControlsDisabled(false);
+    }
   }
 }
 
@@ -327,6 +341,7 @@ elements.more.addEventListener("click", () => {
   limit += pageSize;
   renderHistory();
 });
-elements["account-choice"].addEventListener("change", changeAccounts);
+elements["account-controls"].addEventListener("input", () => { accountEditing = true; });
+elements["account-controls"].addEventListener("submit", changeAccounts);
 window.setInterval(updateTimers, 1000);
 refresh();

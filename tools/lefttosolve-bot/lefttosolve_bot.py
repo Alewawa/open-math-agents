@@ -4280,7 +4280,7 @@ def run_workers(run):
     limits = [run.args.parallel] * len(profiles)
     capacity = sum(limits)
     control = run.activity.data.get("account_control")
-    pool_size = max(map(sum, control["choices"].values())) if control else capacity
+    pool_size = control["max_agents"] if control else capacity
     limit = run.args.attempts
     failed = set()
     queued = checked_candidates(run)
@@ -4295,7 +4295,10 @@ def run_workers(run):
     if send_only:
         say("Buscando pruebas verificadas pendientes de envío en el historial local.")
     else:
-        say(f"Capacidad: {run.args.parallel} problema(s) por cuenta · {capacity} en total.")
+        if control:
+            say(f"Capacidad inicial: {control['agents']} objetivos · ajustable desde el panel.")
+        else:
+            say(f"Capacidad: {run.args.parallel} problema(s) por cuenta · {capacity} en total.")
         if getattr(run.args, "dejar_notas", False):
             say("Reserva inicial en Left to Solve y notas al devolver objetivos sin prueba.")
     if direct:
@@ -4324,9 +4327,9 @@ def run_workers(run):
                     else:
                         ready.append(item)
                 if control:
-                    choice = selected_accounts(run.folder, control)
+                    choice, agents = selected_accounts(run.folder, control)
+                    run.activity.account_allocation(choice, agents, sorted(index + 1 for index in failed))
                     limits = control["choices"][choice]
-                    run.activity.account_allocation(choice, sorted(index + 1 for index in failed))
                 capacity = sum(slots for index, slots in enumerate(limits) if index not in failed)
                 while ready and len(active) < capacity and (not limit or attempted + len(active) < limit):
                     account = next((index for index in order if index not in failed and in_use[index] < limits[index]), None)
