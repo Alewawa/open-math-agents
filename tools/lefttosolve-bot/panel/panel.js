@@ -3,6 +3,7 @@
 const elements = Object.fromEntries([
   "connection", "session-info", "active-count", "capacity-note", "verified-count",
   "submitted-count", "skipped-count", "account-note", "active-items", "history-items",
+  "account-controls", "account-choice", "account-message",
   "search", "status-filter", "type-filter", "history-footer", "history-count", "more",
 ].map(id => [id, document.getElementById(id)]));
 
@@ -19,6 +20,17 @@ const pageSize = 30;
 let limit = pageSize;
 let history = [];
 let signature = "";
+let accountSession = null;
+let accountChoice = "";
+let accountOptions = "";
+let accountRequest = null;
+
+const accountLabels = {
+  inicio: "Configuración del comando",
+  repartir: "5 por cuenta",
+  "cuenta-1": "10 con Cuenta 1",
+  "cuenta-2": "10 con Cuenta 2",
+};
 
 function element(tag, className, text) {
   const node = document.createElement(tag);
@@ -199,6 +211,75 @@ function renderHistory() {
   elements.more.hidden = matching.length <= limit;
 }
 
+function renderAccounts(data, solving) {
+  const control = data.account_control;
+  const selector = elements["account-choice"];
+  const session = data.running && control ? data.started_at : null;
+  elements["account-controls"].hidden = session === null;
+  if (accountSession !== session) {
+    accountSession = session;
+    accountRequest = null;
+    elements["account-message"].textContent = "";
+  }
+  if (session !== null) {
+    const optionKey = JSON.stringify([control.choices, control.paused]);
+    if (optionKey !== accountOptions) {
+      selector.replaceChildren(...Object.entries(control.choices).map(([choice, limits]) => {
+        const option = element("option", "", accountLabels[choice]);
+        option.value = choice;
+        option.disabled = !limits.some((limit, index) => limit && !control.paused.includes(index + 1));
+        return option;
+      }));
+      accountOptions = optionKey;
+    }
+    accountChoice = control.choice;
+    selector.value = accountRequest?.choice ?? accountChoice;
+    selector.disabled = Boolean(accountRequest);
+  }
+  const limits = control?.choices[control.choice];
+  elements["account-note"].textContent = Array.from({ length: data.accounts || 0 }, (_, index) => {
+    const account = index + 1;
+    const count = solving.filter(item => item.account === account).length;
+    const name = "Cuenta " + account + " · ";
+    if (control?.paused.includes(account)) return name + "pausada";
+    if (!limits) return name + count;
+    if (limits[index]) return name + count + "/" + limits[index];
+    return name + (count ? count + " terminando" : "sin asignaciones");
+  }).join("  /  ");
+}
+
+async function changeAccounts() {
+  const selector = elements["account-choice"];
+  if (accountSession === null || accountRequest || selector.value === accountChoice) return;
+  const request = { session: accountSession, choice: selector.value };
+  accountRequest = request;
+  selector.disabled = true;
+  const message = elements["account-message"];
+  message.textContent = "Aplicando la distribución…";
+  try {
+    const response = await fetch("/api/cuentas-codex", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request), signal: AbortSignal.timeout(6000),
+    });
+    if (!response.ok) {
+      const result = await response.json().catch(() => ({}));
+      throw new Error(result.error || "El panel no pudo guardar la distribución.");
+    }
+    if (accountRequest === request) {
+      accountRequest = null;
+      accountChoice = request.choice;
+      selector.disabled = false;
+      message.textContent = "Distribución guardada para los próximos intentos.";
+    }
+  } catch (error) {
+    if (accountRequest !== request) return;
+    accountRequest = null;
+    selector.value = accountChoice;
+    selector.disabled = false;
+    message.textContent = error.message || "El panel no pudo guardar la distribución.";
+  }
+}
+
 function render(data) {
   const active = data.active;
   const solving = active.filter(item => !item.publishing);
@@ -213,11 +294,7 @@ function render(data) {
   elements["verified-count"].textContent = data.history.filter(item => ["verificado", "enviado"].includes(item.status)).length;
   elements["submitted-count"].textContent = data.history.filter(item => item.status === "enviado").length;
   elements["skipped-count"].textContent = data.history.filter(item => item.status === "omitido").length;
-  elements["account-note"].textContent = data.accounts
-    ? Array.from({ length: data.accounts }, (_, index) =>
-        "Cuenta " + (index + 1) + " · " + solving.filter(item => item.account === index + 1).length,
-      ).join("  /  ")
-    : "";
+  renderAccounts(data, solving);
   renderActive(active, data.running, new Map(data.history.map(item => [item.id, item])));
   renderHistory();
 }
@@ -250,5 +327,6 @@ elements.more.addEventListener("click", () => {
   limit += pageSize;
   renderHistory();
 });
+elements["account-choice"].addEventListener("change", changeAccounts);
 window.setInterval(updateTimers, 1000);
 refresh();

@@ -1,7 +1,8 @@
-"""Read-only local monitor for the bot's progress and journal."""
+"""Local monitor and controls for the bot."""
 from contextlib import contextmanager
 import fcntl
 from functools import lru_cache
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -34,6 +35,11 @@ class Activity:
         if getattr(args, "enfoque", False):
             self.data["focus"] = {"members": {}, "events": [], "ceiling": getattr(args, "max_difficulty", 60)}
             self.data["capacity"] = 1
+        elif getattr(args, "action", None) == "ejecutar" and getattr(args, "reservar_al_verificar", False):
+            control = account_control(args)
+            self.data["account_control"] = control
+            control["choice"] = selected_accounts(self.folder, control)
+            self.data["capacity"] = sum(control["choices"][control["choice"]])
         self.save()
         try:
             yield
@@ -95,6 +101,17 @@ class Activity:
                     item.update(phase=phase, phase_time=now)
                 self.save()
 
+    def account_allocation(self, choice, paused):
+        with self.lock:
+            control = self.data["account_control"]
+            if control["choice"] == choice and control["paused"] == paused:
+                return
+            control.update(choice=choice, paused=paused)
+            self.data["capacity"] = sum(
+                limit for account, limit in enumerate(control["choices"][choice], 1) if account not in paused
+            )
+            self.save()
+
     def focus_update(self, **changes):
         with self.lock:
             focus = self.data.get("focus")
@@ -137,6 +154,55 @@ def read_state(path):
         return json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
+
+
+def account_control(args):
+    profiles = [str(profile) if profile is not None else None for profile in args.codex_profiles]
+    profile_key = hashlib.sha256(json.dumps(profiles).encode()).hexdigest()
+    choices = {"cuenta-1": [10]}
+    if len(profiles) == 2:
+        choices = {"repartir": [5, 5], "cuenta-1": [10, 0], "cuenta-2": [0, 10]}
+    initial_limits = [args.parallel] * len(profiles)
+    initial = next((name for name, limits in choices.items() if limits == initial_limits), "inicio")
+    if initial == "inicio":
+        choices = {"inicio": initial_limits, **choices}
+    return {"profile_key": profile_key, "choices": choices, "initial": initial, "paused": []}
+
+
+def selected_accounts(folder, control):
+    try:
+        saved = read_state(folder / "cuentas-codex.json")
+    except (OSError, ValueError):
+        return control["initial"]
+    if not isinstance(saved, dict):
+        return control["initial"]
+    choice = saved.get("choice")
+    if saved.get("profile_key") == control["profile_key"] and isinstance(choice, str) and choice in control["choices"]:
+        return choice
+    return control["initial"]
+
+
+def save_account_selection(folder, data):
+    if set(data) != {"session", "choice"} or not isinstance(data["choice"], str):
+        raise ValueError("Elige una distribución de cuentas válida.")
+    with (folder / "cuentas-codex.lock").open("a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        activity = read_state(folder / "activity.json")
+        control = activity.get("account_control")
+        if (not control or not activity.get("running") or not bot_has_lock(folder / "lock")
+                or data["session"] != activity.get("started_at")):
+            raise RuntimeError("La sesión cambió. Abre el monitor del bot actualizado y vuelve a elegir.")
+        choice = data["choice"]
+        if choice not in control["choices"]:
+            raise ValueError("Esa distribución no está disponible para los perfiles de esta ejecución.")
+        if not any(limit and account not in control["paused"]
+                   for account, limit in enumerate(control["choices"][choice], 1)):
+            raise ValueError("Las cuentas elegidas están pausadas por un error de Codex.")
+        path = folder / "cuentas-codex.json"
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"profile_key": control["profile_key"], "choice": choice}) + "\n", encoding="utf-8")
+        temporary.replace(path)
+        return choice
 
 
 def focus_selection(folder):
@@ -228,6 +294,8 @@ def snapshot(folder):
     history = read_state(folder / "state.json")
     if activity.get("running") and not bot_has_lock(folder / "lock"):
         activity.update(running=False, active={}, status="El bot ya no está activo")
+    if control := activity.get("account_control"):
+        control.pop("profile_key", None)
     fields = (
         "id", "kind", "difficulty", "points", "account", "time", "updated_at",
         "status", "reason", "summary", "source", "url", "pending_pr", "desk_note", "artifact", "channel",
@@ -308,15 +376,15 @@ def handler_for(folder, *, focus=False, search_problems=None, validate_problem_i
                 self.send_error(404)
 
         def do_POST(self):
-            if self.path != "/api/enfoque/seleccion":
+            if self.path not in ("/api/enfoque/seleccion", "/api/cuentas-codex"):
                 self.send_error(501, "Operación POST no disponible")
                 return
             origin = self.headers.get("Origin")
             if not self.local_host() or origin != f"http://{self.headers['Host']}":
                 address = f"http://localhost:{self.server.server_port}"
-                self.send_json(403, {"error": f"Abre el panel directamente en {address} para elegir un problema."})
+                self.send_json(403, {"error": f"Abre el panel directamente en {address} para cambiar la selección."})
                 return
-            if validate_problem_id is None:
+            if self.path == "/api/enfoque/seleccion" and validate_problem_id is None:
                 self.send_json(501, {"error": "Reinicia el servidor local con el comando panel-enfoque actualizado."})
                 return
             try:
@@ -328,6 +396,18 @@ def handler_for(folder, *, focus=False, search_problems=None, validate_problem_i
                     raise ValueError
             except (OSError, ValueError):
                 self.send_json(400, {"error": "La solicitud de selección no es válida."})
+                return
+            if self.path == "/api/cuentas-codex":
+                try:
+                    choice = save_account_selection(folder, data)
+                except RuntimeError as error:
+                    self.send_json(409, {"error": str(error)})
+                except ValueError as error:
+                    self.send_json(400, {"error": str(error)})
+                except OSError:
+                    self.send_json(503, {"error": "No se pudo guardar la selección de cuentas."})
+                else:
+                    self.send_json(200, {"choice": choice})
                 return
             try:
                 if set(data) == {"ticket"} and isinstance(data["ticket"], str):

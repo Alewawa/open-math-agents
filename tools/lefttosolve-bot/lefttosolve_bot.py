@@ -26,7 +26,7 @@ import threading
 import time
 from urllib.parse import quote, unquote, urlencode, urlsplit
 
-from lefttosolve_panel import Activity, clear_focus_selection, focus_selection, save_focus_selection, serve_panel
+from lefttosolve_panel import Activity, clear_focus_selection, focus_selection, save_focus_selection, selected_accounts, serve_panel
 
 SITE = "https://lefttosolve.com"
 UPSTREAM = "lefttosolve2/open-math-agents"
@@ -4275,8 +4275,12 @@ def run_focus(run):
 
 def run_workers(run):
     profiles = run.args.codex_profiles
-    slots = deque(profiles * run.args.parallel)
-    capacity = len(slots)
+    order = deque(range(len(profiles)))
+    in_use = [0] * len(profiles)
+    limits = [run.args.parallel] * len(profiles)
+    capacity = sum(limits)
+    control = run.activity.data.get("account_control")
+    pool_size = max(map(sum, control["choices"].values())) if control else capacity
     limit = run.args.attempts
     failed = set()
     queued = checked_candidates(run)
@@ -4309,7 +4313,7 @@ def run_workers(run):
         if direct or (late_reservation and run.args.create_pr):
             run.publisher = stack.enter_context(Publisher(run))
         finder = stack.enter_context(ThreadPoolExecutor(max_workers=1))
-        pool = stack.enter_context(ThreadPoolExecutor(max_workers=capacity))
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=pool_size))
         try:
             while True:
                 if searching is not None and searching.done():
@@ -4319,11 +4323,25 @@ def run_workers(run):
                         exhausted = True
                     else:
                         ready.append(item)
-                while slots and ready and (not limit or attempted + len(active) < limit):
-                    profile = slots.popleft()
-                    active[pool.submit(tracked_attempt, run, ready.popleft(), profile)] = profile
-                if not active and (not slots or (limit and attempted >= limit) or (exhausted and not ready)):
+                if control:
+                    choice = selected_accounts(run.folder, control)
+                    limits = control["choices"][choice]
+                    run.activity.account_allocation(choice, sorted(index + 1 for index in failed))
+                capacity = sum(slots for index, slots in enumerate(limits) if index not in failed)
+                while ready and len(active) < capacity and (not limit or attempted + len(active) < limit):
+                    account = next((index for index in order if index not in failed and in_use[index] < limits[index]), None)
+                    if account is None:
+                        break
+                    order.remove(account)
+                    order.append(account)
+                    active[pool.submit(tracked_attempt, run, ready.popleft(), profiles[account])] = account
+                    in_use[account] += 1
+                if not active and ((limit and attempted >= limit) or (exhausted and not ready)):
                     break
+                if not active and not capacity:
+                    if not control or len(failed) == len(profiles) or run.stop.wait(1):
+                        break
+                    continue
                 if (
                     searching is None and not exhausted and len(ready) < capacity
                     and (not limit or attempted + len(active) + len(ready) < limit)
@@ -4332,20 +4350,17 @@ def run_workers(run):
                 waiting = set(active)
                 if searching is not None:
                     waiting.add(searching)
-                done, _ = wait(waiting, return_when=FIRST_COMPLETED)
+                done, _ = wait(waiting, timeout=1 if control else None, return_when=FIRST_COMPLETED)
                 done.discard(searching)
                 for task in done:
-                    profile = active.pop(task)
+                    account = active.pop(task)
+                    in_use[account] -= 1
                     try:
                         attempted += task.result()
                     except CodexError as error:
-                        if profile not in failed:
-                            failed.add(profile)
-                            account = profiles.index(profile) + 1
-                            say(f"Cuenta {account} pausada. {error}")
-                    if profile not in failed:
-                        slots.append(profile)
-                slots = deque(profile for profile in slots if profile not in failed)
+                        if account not in failed:
+                            failed.add(account)
+                            say(f"Cuenta {account + 1} pausada. {error}")
         except BaseException:
             run.stop.set()
             raise

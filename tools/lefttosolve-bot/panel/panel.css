@@ -59,6 +59,8 @@ h1 { font-size: clamp(2rem, 4vw, 3.2rem); line-height: 1.13; letter-spacing: -.0
 
 .board { margin-top: 1.6rem; background: var(--panel); border: 1px solid var(--line); border-radius: .9rem; overflow: hidden; }
 .section-heading { display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: 1.15rem 1.25rem; }
+.account-controls { display: flex; flex-wrap: wrap; align-items: end; gap: .6rem 1rem; padding: 0 1.25rem 1rem; }
+.account-controls .section-note { align-self: flex-end; padding-bottom: .5rem; }
 h2 { font-size: 1.2rem; letter-spacing: -.01em; }
 .table-wrap { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; text-align: left; }
@@ -121,7 +123,7 @@ button:hover { background: #2b3443; }
   .header-inner { min-height: 3.75rem; }
   .metric { padding: .85rem; min-height: 7.6rem; }
   .metric dd { font-size: 2rem; }
-  .section-heading, th, td, .history-footer { padding-inline: .85rem; }
+  .section-heading, .account-controls, th, td, .history-footer { padding-inline: .85rem; }
   .section-heading { align-items: flex-start; flex-direction: column; gap: .6rem; }
   .filters, .filters label, input { width: 100%; }
 }

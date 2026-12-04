@@ -85,6 +85,8 @@ python3 tools/lefttosolve-bot/lefttosolve_bot.py ejecutar \
 
 `--paralelo 5` permite hasta cinco problemas activos por cuenta. Con los dos perfiles, el máximo es diez. Codex trabaja en paralelo y el verificador de Lean usa el checkout compartido de a una prueba por vez. `--intentos` cuenta el total de problemas de la ejecución entre todas las cuentas. Para usar solo la sesión habitual de Codex con cinco problemas a la vez, omite las opciones `--perfil-codex`.
 
+En el monitor general, **Cuentas de Codex** permite asignar los diez puestos a la Cuenta 1, a la Cuenta 2 o repartir cinco por cuenta. Aparece en el modo paralelo de verificación local, incluido `--enviar-api` con su configuración habitual. Las cuentas se numeran según el orden de `--perfil-codex`. Los intentos en curso terminan con la cuenta que los inició y los nuevos usan la distribución elegida. La selección se guarda para próximos arranques con los mismos perfiles en el mismo orden.
+
 ### Diez pasos pequeños con notas en Left to Solve
 
 ```bash
