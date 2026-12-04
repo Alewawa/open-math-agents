@@ -89,6 +89,8 @@ En el monitor general, **Agentes en paralelo** permite elegir entre 10 y 100 int
 
 Al iniciar, el bot intenta subir su límite de archivos abiertos cuando el sistema lo permite. Si el límite obliga a reducir el paralelismo, el monitor muestra la capacidad disponible junto a la cantidad solicitada. Ante un `Too many open files`, la ejecución paralela aplaza nuevos intentos y continúa con menos puestos.
 
+Si un error del sistema detiene la ejecución, la terminal indica la ruta del registro `error-sistema-*.log`. El registro incluye la hora y la operación que falló. En macOS puedes comparar esa hora con `pmset -g log` para comprobar si coincidió con un reposo o una reactivación.
+
 ### Diez pasos pequeños con notas en Left to Solve
 
 ```bash

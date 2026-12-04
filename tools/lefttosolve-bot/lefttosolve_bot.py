@@ -26,6 +26,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from urllib.parse import quote, unquote, urlencode, urlsplit
 
 from lefttosolve_panel import Activity, clear_focus_selection, focus_selection, save_focus_selection, selected_accounts, serve_panel
@@ -270,15 +271,29 @@ def published_reference(value):
     return ""
 
 
-def stop_process(process):
-    with suppress(ProcessLookupError):
-        os.killpg(process.pid, signal.SIGTERM)
+def signal_command(process, sig):
     try:
-        process.communicate(timeout=3)
-    except subprocess.TimeoutExpired:
-        with suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGKILL)
-        process.communicate()
+        os.killpg(process.pid, sig)
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        try:
+            process.send_signal(sig)
+        except ProcessLookupError:
+            return
+        except PermissionError as error:
+            raise BotError(f"El sistema denegó la señal {sig.name} a {process.args[0]} (PID {process.pid}).") from error
+
+
+def stop_process(process):
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        signal_command(process, sig)
+        try:
+            process.communicate(timeout=3)
+        except subprocess.TimeoutExpired:
+            continue
+        return
+    raise BotError(f"No se pudo detener {process.args[0]} (PID {process.pid}).")
 
 
 def command(args, cwd=None, *, data=None, env=None, timeout=60, check=True, stop=None):
@@ -291,10 +306,17 @@ def command(args, cwd=None, *, data=None, env=None, timeout=60, check=True, stop
                 stdin = stack.enter_context(tempfile.TemporaryFile())
                 stdin.write(data.encode("utf-8"))
                 stdin.seek(0)
-            process = stack.enter_context(subprocess.Popen(
-                args, cwd=cwd, env=env, text=True, encoding="utf-8", start_new_session=True,
-                stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            ))
+            try:
+                process = subprocess.Popen(
+                    args, cwd=cwd, env=env, text=True, encoding="utf-8", start_new_session=True,
+                    stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+            except PermissionError as error:
+                raise BotError(f"El sistema denegó el arranque de {args[0]}. {error}") from error
+            # communicate() espera al hijo. Si el sistema impide detenerlo, cerrar
+            # las tuberías permite avisar sin esperar indefinidamente en Popen.__exit__.
+            stack.callback(process.stdout.close)
+            stack.callback(process.stderr.close)
             deadline = None if timeout is None else time.monotonic() + timeout
             try:
                 while True:
@@ -310,7 +332,7 @@ def command(args, cwd=None, *, data=None, env=None, timeout=60, check=True, stop
                         break
                     except subprocess.TimeoutExpired:
                         continue
-            except (KeyboardInterrupt, CommandTimeout, RunStopped):
+            except (KeyboardInterrupt, CommandTimeout, RunStopped, OSError):
                 stop_process(process)
                 raise
     except FileNotFoundError as error:
@@ -4603,8 +4625,7 @@ def options():
     return args
 
 
-def main():
-    args = options()
+def run_action(args):
     if args.action == "ejecutar":
         raise_descriptor_limit()
     site = Site()
@@ -4687,6 +4708,32 @@ def main():
                 run_focus(run)
             else:
                 run_workers(run)
+
+
+def log_system_error(args, error):
+    timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
+    details = f"{timestamp} · {args.action}\n" + "".join(traceback.format_exception(error))
+    folder = args.repo / ".oma" / "lefttosolve-bot"
+    for directory in (folder, None):
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", dir=directory, prefix="error-sistema-",
+                                             suffix=".log", encoding="utf-8", delete=False) as log:
+                log.write(details)
+            say(f"Diagnóstico local: {log.name}")
+            return
+        except OSError:
+            continue
+    print(details, file=sys.stderr, end="")
+
+
+def main():
+    args = options()
+    try:
+        run_action(args)
+    except (BotError, OSError) as error:
+        if isinstance(error, OSError) or isinstance(error.__cause__, PermissionError):
+            log_system_error(args, error)
+        raise
 
 
 if __name__ == "__main__":
