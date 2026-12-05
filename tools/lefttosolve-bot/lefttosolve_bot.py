@@ -29,12 +29,15 @@ import time
 import traceback
 from urllib.parse import quote, unquote, urlencode, urlsplit
 
-from lefttosolve_panel import Activity, clear_focus_selection, focus_selection, save_focus_selection, selected_accounts, serve_panel
+from lefttosolve_panel import (
+    MAX_DIFFICULTY, Activity, WorkSelection, clear_focus_selection, focus_selection,
+    save_focus_selection, selected_accounts, selected_work, serve_panel,
+)
 
 SITE = "https://lefttosolve.com"
 UPSTREAM = "lefttosolve2/open-math-agents"
 UPSTREAM_GIT = f"https://github.com/{UPSTREAM}.git"
-CEILING = 65
+ALL_DIFFICULTIES = WorkSelection(1, MAX_DIFFICULTY)
 PAGE_SIZE = 200
 STEP_PRIORITY_BATCH = 8
 FOCUS_DISCOVERY_BATCH = 3
@@ -458,11 +461,11 @@ class Site:
         return status, payload
 
 
-def eligible(problem, ceiling, *, catalogue=False, include_busy=False):
+def eligible(problem, ceiling, *, minimum=1, catalogue=False, include_busy=False):
     difficulty = problem.get("difficulty")
     return (
         problem.get("kind") == "open"
-        and type(difficulty) is int and 1 <= difficulty <= ceiling
+        and type(difficulty) is int and minimum <= difficulty <= ceiling
         and isinstance(problem.get("id"), str) and PROBLEM_ID.fullmatch(problem["id"])
         and (not catalogue or (
             problem.get("solved") is False and problem.get("claimed") is not True
@@ -471,7 +474,7 @@ def eligible(problem, ceiling, *, catalogue=False, include_busy=False):
     )
 
 
-def candidates(site, ceiling, *, include_busy=False, stop=None):
+def candidates(site, ceiling, *, minimum=1, include_busy=False, stop=None):
     offset = 0
     seen = set()
     while True:
@@ -495,7 +498,8 @@ def candidates(site, ceiling, *, include_busy=False, stop=None):
                 continue
             if type(item.get("difficulty")) is int and item["difficulty"] > ceiling:
                 return
-            if eligible(item, ceiling, catalogue=True, include_busy=include_busy) and item["id"] not in seen:
+            if (eligible(item, ceiling, minimum=minimum, catalogue=True, include_busy=include_busy)
+                    and item["id"] not in seen):
                 seen.add(item["id"])
                 yield item
         offset += len(items)
@@ -503,8 +507,9 @@ def candidates(site, ceiling, *, include_busy=False, stop=None):
             return
 
 
-def reduction_steps(run, parent, *, detail=None):
+def reduction_steps(run, parent, *, detail=None, selection=None):
     parent_id = parent["id"]
+    selection = selection or WorkSelection(1, run.args.max_difficulty)
     reductions = run.root / "reductions"
     if detail is None:
         for reduction_file in reductions.glob(f"{parent_id}.R*.lean"):
@@ -528,7 +533,7 @@ def reduction_steps(run, parent, *, detail=None):
             raise BotError(f"No se pudo consultar la reducción de {parent_id} (HTTP {status}).")
     if (
         detail.get("id") != parent_id or detail.get("solution") is not None
-        or not eligible(detail, run.args.max_difficulty)
+        or not eligible(detail, selection.maximum, minimum=selection.minimum)
     ):
         return
     seen = set()
@@ -1549,8 +1554,9 @@ def focus_diagnostic(run, problem_id, message):
         say(f"{problem_id} · {message}")
 
 
-def public_assignment(run, item, *, stop=None, retry_unavailable=False, quick=False):
+def public_assignment(run, item, *, stop=None, retry_unavailable=False, quick=False, selection=None):
     stop = run.stop if stop is None else stop
+    selection = selection or WorkSelection(1, run.args.max_difficulty)
     problem_id = item["id"]
     run.activity.phase(problem_id, "Consultando el objetivo público")
     handle = run.user.get("login")
@@ -1595,14 +1601,14 @@ def public_assignment(run, item, *, stop=None, retry_unavailable=False, quick=Fa
         if (
             any(detail.get(key) != item[key] for key in ("kind", "parent", "reduction"))
             or any(detail.get(key) is not False for key in ("solved", "blocked", "refuted"))
-            or type(item.get("difficulty")) is not int or not 1 <= item["difficulty"] <= run.args.max_difficulty
+            or not selection.allows(item.get("difficulty"))
             or type(detail.get("k")) is not int or not isinstance(detail.get("statement"), str)
             or not (run.root / "reductions" / f"{item['reduction']}.lean").is_file()
         ):
             focus_diagnostic(run, problem_id, "El paso no cumple las condiciones de la ruta o falta su reducción local.")
             return None
         detail = dict(detail, lean=f"def H{detail['k']} : Prop := {detail['statement']}")
-    elif not eligible(detail, run.args.max_difficulty):
+    elif not eligible(detail, selection.maximum, minimum=selection.minimum):
         focus_diagnostic(run, problem_id, "El problema dejó de estar abierto dentro del límite de dificultad.")
         return None
     return {
@@ -1613,8 +1619,9 @@ def public_assignment(run, item, *, stop=None, retry_unavailable=False, quick=Fa
 
 
 @contextmanager
-def reserve(run, item, *, wait_for_capacity=True, stop=None):
+def reserve(run, item, *, wait_for_capacity=True, stop=None, selection=None):
     stop = run.stop if stop is None else stop
+    selection = selection or WorkSelection(1, run.args.max_difficulty)
     problem_id = item["id"]
     run.activity.phase(problem_id, "Reservando en Left to Solve")
     try:
@@ -1635,7 +1642,7 @@ def reserve(run, item, *, wait_for_capacity=True, stop=None):
     if step:
         matches = all(reported.get(key) == item[key] for key in ("kind", "parent", "reduction"))
     else:
-        matches = eligible(reported, run.args.max_difficulty)
+        matches = eligible(reported, selection.maximum, minimum=selection.minimum)
     with Lease(run.site, token, problem_id, progress=run.args.progreso, activity=run.activity,
                on_release=run.reservation_released) as lease:
         if (
@@ -1743,7 +1750,7 @@ def submit_verified(run, item, entry, proof, folder, signature, lease=None, *, s
                 if time.monotonic() < run.github_retry_at:
                     entry["reason"] = "Envío aplazado mientras se recupera GitHub."
                     return run.github_retry_at
-                current = public_assignment(run, item, stop=stop, **({"retry_unavailable": True} if durable else {}))
+                current = public_assignment(run, item, stop=stop, retry_unavailable=durable, selection=ALL_DIFFICULTIES)
                 if current is None:
                     entry["reason"] = "El objetivo dejó de estar disponible para el envío."
                     return
@@ -1774,7 +1781,9 @@ def submit_verified(run, item, entry, proof, folder, signature, lease=None, *, s
                 return
             entry.pop("pending_pr", None)
             if late_reservation:
-                reservation = stack.enter_context(reserve(run, item, wait_for_capacity=False, stop=stop))
+                reservation = stack.enter_context(reserve(
+                    run, item, wait_for_capacity=False, stop=stop, selection=ALL_DIFFICULTIES,
+                ))
                 if reservation is None:
                     pause = run.desk_pause
                     if durable and pause and pause.until > time.monotonic():
@@ -2287,7 +2296,7 @@ def batch_targets(run, jobs):
         else:
             entry.pop("pending_pr", None)
             try:
-                current = public_assignment(run, item, retry_unavailable=True, quick=True)
+                current = public_assignment(run, item, retry_unavailable=True, quick=True, selection=ALL_DIFFICULTIES)
                 if current is None:
                     entry["reason"] = "El objetivo dejó de estar disponible."
                 elif publication_signature(run, item, current) != signature:
@@ -2435,6 +2444,7 @@ def show_batch(root, folder):
 
 
 def verified_batch_jobs(run):
+    ceiling = MAX_DIFFICULTY if getattr(run.args, "action", None) == "ejecutar" else run.args.max_difficulty
     with run.state_lock:
         saved = [entry.copy() for entry in run.journal.values() if entry.get("status") == "verificado"]
     for entry in sorted(saved, key=lambda entry: entry.get("time", 0)):
@@ -2448,7 +2458,7 @@ def verified_batch_jobs(run):
         if entry.get("artifact") and not is_reduction_path(problem_id, entry["artifact"]):
             continue
         difficulty = entry.get("difficulty")
-        if kind not in ("open", "step") or type(difficulty) is not int or not 1 <= difficulty <= run.args.max_difficulty:
+        if kind not in ("open", "step") or type(difficulty) is not int or not 1 <= difficulty <= ceiling:
             continue
         item = {"id": problem_id, "kind": kind, "difficulty": difficulty, "points": entry.get("points")}
         if kind == "step":
@@ -2716,7 +2726,7 @@ def site_batch_files(run, jobs, own_submissions):
             say(f"{problem_id} · la dependencia todavía no coincide con main.")
             continue
         try:
-            current = public_assignment(run, item, retry_unavailable=True, quick=True)
+            current = public_assignment(run, item, retry_unavailable=True, quick=True, selection=ALL_DIFFICULTIES)
             source = (run.folder / "verified" / f"{problem_id}.lean").read_bytes().decode("utf-8")
         except (BotError, OSError, UnicodeError) as error:
             say(f"{problem_id} · sigue en cola. {short_message(error)}")
@@ -3296,13 +3306,15 @@ def try_reduction(run, item, assigned, entry, context, temporary, profile, secon
     return True
 
 
-def attempt(run, item, profile, *, stop=None, team_profiles=None):
+def attempt(run, item, profile, *, stop=None, team_profiles=None, selection=None):
     stop = run.stop if stop is None else stop
     args, site, root, folder = run.args, run.site, run.root, run.folder
     problem_id = item["id"]
     late_reservation = getattr(args, "reservar_al_verificar", False)
     focused = getattr(args, "enfoque", False)
     leave_notes = getattr(args, "dejar_notas", False)
+    prefer_proofs = selection is not None and selection.prefer_proofs
+    selection_options = {"selection": selection} if selection is not None else {}
     if leave_notes and not should_attempt(run, problem_id):
         return False
     if focused and run.previous(problem_id).get("status") == "verificado":
@@ -3318,7 +3330,7 @@ def attempt(run, item, profile, *, stop=None, team_profiles=None):
     with ExitStack() as stack:
         if late_reservation:
             try:
-                assigned = public_assignment(run, item, stop=stop)
+                assigned = public_assignment(run, item, stop=stop, **selection_options)
             except BotError as error:
                 if not focused:
                     raise
@@ -3330,15 +3342,21 @@ def attempt(run, item, profile, *, stop=None, team_profiles=None):
         else:
             if leave_notes:
                 try:
-                    if public_assignment(run, item, stop=stop) is None:
+                    public = public_assignment(run, item, stop=stop, **selection_options)
+                    if public is None:
                         return False
                 except BotError as error:
                     say(f"{problem_id} · ficha pública sin confirmar. {short_message(error)}")
                     return False
-            reservation = stack.enter_context(reserve(run, item))
+            reservation = stack.enter_context(reserve(run, item, **selection_options))
             if reservation is None:
                 return False
             assigned, progress = reservation
+            if leave_notes and getattr(args, "proponer_reducciones", False):
+                assigned = {
+                    "reductionFile": public.get("reductionFile"), "reductionSkeleton": public.get("reductionSkeleton"),
+                    **assigned,
+                }
         reported = assigned["problem"]
         relative = assigned["file"]
         step = item["kind"] == "step"
@@ -3452,7 +3470,8 @@ def attempt(run, item, profile, *, stop=None, team_profiles=None):
             and not (root / reduction_path).exists()
         ):
             reduction_seconds = min(8 * 60, remaining // 5)
-            remaining -= reduction_seconds
+            if not prefer_proofs:
+                remaining -= reduction_seconds
         lean_timeout = getattr(args, "lean_minutes", 0) * 60 or None
         reason = ""
         checked_proofs = set()
@@ -3545,7 +3564,8 @@ def attempt(run, item, profile, *, stop=None, team_profiles=None):
                 if not proof.strip():
                     reason = reason or "Codex terminó sin entregar una prueba completa."
                     context["previous_attempt"] = summary.strip()[:1200]
-                    if attempt_number and not gained_advice and not (checked_proofs and entry.get("draft")):
+                    if (attempt_number and not prefer_proofs and not gained_advice
+                            and not (checked_proofs and entry.get("draft"))):
                         break
                     continue
                 if len(proof.encode()) > 200_000 or proof.splitlines()[0] != skeleton.splitlines()[0]:
@@ -3562,6 +3582,9 @@ def attempt(run, item, profile, *, stop=None, team_profiles=None):
                 if proof in checked_proofs:
                     if checkpoint:
                         save_progress(checkpoint, dict(round_record, verdict="repetido"))
+                    if prefer_proofs:
+                        context["previous_attempt"] = "El candidato repitió una prueba rechazada. Ensaya otra vía para cerrar la meta."
+                        continue
                     if gained_advice:
                         continue
                     break
@@ -3649,6 +3672,13 @@ def attempt(run, item, profile, *, stop=None, team_profiles=None):
         entry.pop("unfinished", None)
         entry["reason"] = reason
         run.record(entry)
+        if reduction_seconds and prefer_proofs:
+            if entry.get("draft") or progress.reason == "out_of_time":
+                reduction_seconds = 0
+            else:
+                reduction_seconds = min(reduction_seconds, max(0, remaining))
+        elif reduction_seconds:
+            reduction_seconds += max(0, remaining)
         if reduction_seconds and not progress.settled.is_set():
             if time.monotonic() - last_pr_check >= GITHUB_PREFLIGHT_INTERVAL:
                 if preflight_open_proof(run, item, entry, account, stop=stop):
@@ -3656,7 +3686,7 @@ def attempt(run, item, profile, *, stop=None, team_profiles=None):
             with tempfile.TemporaryDirectory(prefix="reduction-", dir=folder) as directory:
                 if try_reduction(
                     run, item, assigned, entry, context, Path(directory), profile,
-                    max(0, remaining) + reduction_seconds, signature, progress, stop,
+                    reduction_seconds, signature, progress, stop,
                 ):
                     return True
         if leave_notes:
@@ -3667,10 +3697,12 @@ def attempt(run, item, profile, *, stop=None, team_profiles=None):
         return True
 
 
-def work_items(run):
+def work_items(run, *, selection=None):
+    selection = selection or WorkSelection(1, run.args.max_difficulty)
     include_steps = run.args.incluir_pasos
     steps_only = getattr(run.args, "solo_pasos", False)
-    parents = candidates(run.site, run.args.max_difficulty, include_busy=include_steps, stop=run.discovery_stop)
+    parents = candidates(run.site, selection.maximum, minimum=selection.minimum,
+                         include_busy=include_steps, stop=run.discovery_stop)
     if not include_steps:
         yield from parents
         return
@@ -3678,7 +3710,7 @@ def work_items(run):
     if run.args.progreso:
         say("Buscando pasos pendientes y ordenándolos por tamaño.")
     while batch := list(islice(parents, STEP_PRIORITY_BATCH)):
-        steps = [step for parent in batch for step in reduction_steps(run, parent)]
+        steps = [step for parent in batch for step in reduction_steps(run, parent, selection=selection)]
         steps.sort(key=step_size_order if steps_only else lambda step: (
             step["points"] or inf, step["statement_size"] or inf, step["difficulty"], step["id"],
         ))
@@ -3690,6 +3722,8 @@ def work_items(run):
 def local_reduction_index(run, solved, live):
     index = {}
     for path in (run.root / "reductions").glob("*.lean"):
+        if run.discovery_stop.is_set():
+            raise RunStopped
         reduction = path.stem
         match = REDUCTION_FILE.fullmatch(reduction)
         if not match or not PROBLEM_ID.fullmatch(reduction) or not path.is_file():
@@ -3718,7 +3752,7 @@ def step_size_order(step):
     return step["statement_size"] or inf, step["difficulty"], step["id"]
 
 
-def small_steps_from_map(run, index):
+def small_steps_from_map(run, index, *, selection):
     try:
         status, data = run.site.json("/map-data.json", stop=run.discovery_stop, quick=True)
     except BotError:
@@ -3736,12 +3770,13 @@ def small_steps_from_map(run, index):
         if type(kind) is not int or type(difficulty) is not int:
             continue
         matched = True
-        if kind == 0 and 1 <= difficulty <= run.args.max_difficulty:
+        if kind == 0 and selection.allows(difficulty):
             steps.extend(dict(step, difficulty=difficulty) for step in index[problem_id].values())
     return sorted(steps, key=step_size_order) if matched else None
 
 
-def local_batches(run):
+def local_batches(run, *, selection=None):
+    selection = selection or WorkSelection(1, run.args.max_difficulty)
     steps_only = getattr(run.args, "solo_pasos", False)
     if run.args.progreso:
         say("Preparando la cola con las reducciones del checkout.")
@@ -3751,18 +3786,19 @@ def local_batches(run):
         status, data = 0, {}
     if status != 200 or not isinstance(data.get("solved"), list) or not isinstance(data.get("live"), dict):
         say("El mapa del sitio no está disponible. Buscando desde el catálogo normal.")
-        yield work_items(run)
+        yield work_items(run, selection=selection)
         return
     solved = {id_ for id_ in data["solved"] if isinstance(id_, str)}
     index = local_reduction_index(run, solved, data["live"])
     if steps_only:
         if not index:
             return
-        chosen = small_steps_from_map(run, index)
+        chosen = small_steps_from_map(run, index, selection=selection)
         if chosen is not None:
             yield chosen
             return
-    parents = candidates(run.site, run.args.max_difficulty, include_busy=True, stop=run.discovery_stop)
+    parents = candidates(run.site, selection.maximum, minimum=selection.minimum,
+                         include_busy=True, stop=run.discovery_stop)
     while batch := list(islice(parents, PAGE_SIZE if steps_only else STEP_PRIORITY_BATCH)):
         steps = [
             dict(step, difficulty=parent["difficulty"])
@@ -3774,7 +3810,8 @@ def local_batches(run):
             yield [parent for parent in batch if parent.get("liveAgents") == 0]
 
 
-def backlog_batches(run, *, verified_only=False):
+def backlog_batches(run, *, verified_only=False, selection=None):
+    selection = selection or WorkSelection(1, run.args.max_difficulty)
     with run.state_lock:
         entries = [
             entry.copy() for entry in run.journal.values()
@@ -3796,12 +3833,15 @@ def backlog_batches(run, *, verified_only=False):
                     continue
                 parent_id = reduction[1]
                 if parent_id not in reductions:
-                    reductions[parent_id] = {item["id"]: item for item in reduction_steps(run, {"id": parent_id})}
+                    reductions[parent_id] = {
+                        item["id"]: item for item in reduction_steps(run, {"id": parent_id}, selection=selection)
+                    }
                 item = reductions[parent_id].get(problem_id)
             else:
                 status, detail = run.site.json(f"/api/problems/{quote(problem_id, safe='')}", stop=run.discovery_stop)
                 item = detail if (
-                    status == 200 and detail.get("id") == problem_id and eligible(detail, run.args.max_difficulty)
+                    status == 200 and detail.get("id") == problem_id
+                    and eligible(detail, selection.maximum, minimum=selection.minimum)
                     and detail.get("solution") is None and detail.get("solved") is not True
                     and not (detail.get("claimed") or detail.get("claim")) and detail.get("liveAgents") == 0
                 ) else None
@@ -3823,15 +3863,16 @@ def remaining_candidates(run, items=None, *, seen=None):
             yield item
 
 
-def checked_candidates(run):
+def checked_candidates(run, *, selection=None):
     if getattr(run.args, "action", None) == "enviar-pendientes":
         for batch in backlog_batches(run, verified_only=True):
             yield from batch
         return
     parallel = run.args.parallel * len(run.args.codex_profiles)
     batch_size = min(6, parallel, run.args.attempts or 6)
-    batches = local_batches(run) if run.args.cola_local and run.args.incluir_pasos else (None,)
-    sources = batches if getattr(run.args, "solo_pasos", False) else chain(backlog_batches(run), batches)
+    batches = (local_batches(run, selection=selection) if run.args.cola_local and run.args.incluir_pasos
+               else (work_items(run, selection=selection),))
+    sources = batches if getattr(run.args, "solo_pasos", False) else chain(backlog_batches(run, selection=selection), batches)
     seen = set()
     for source in sources:
         queued = remaining_candidates(run, source, seen=seen)
@@ -4328,6 +4369,9 @@ def run_workers(run):
     limits = [run.args.parallel] * len(profiles)
     capacity = sum(limits)
     control = run.activity.data.get("account_control")
+    work_control = run.activity.data.get("work_selection")
+    selection = WorkSelection(**work_control) if work_control else None
+    configured = False
     pool_size = control["max_agents"] if control else capacity
     soft_limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
     descriptor_capacity = descriptor_worker_capacity(soft_limit, pool_size)
@@ -4335,7 +4379,7 @@ def run_workers(run):
         say(f"Límite de archivos abiertos: {soft_limit} · hasta {descriptor_capacity} objetivos simultáneos.")
     limit = run.args.attempts
     failed = set()
-    queued = checked_candidates(run)
+    queued = checked_candidates(run, selection=selection) if selection else checked_candidates(run)
     discovered = set()
     ready = deque()
     active = {}
@@ -4373,20 +4417,33 @@ def run_workers(run):
         try:
             while True:
                 descriptor_pressure = False
+                if work_control and (saved_selection := selected_work(run.folder)):
+                    configured = True
+                    if (selection.minimum, selection.maximum) != (saved_selection.minimum, saved_selection.maximum):
+                        if searching is not None:
+                            run.discovery_stop.set()
+                        discovered.difference_update(item["id"] for item in ready)
+                        ready.clear()
+                        queued = checked_candidates(run, selection=saved_selection)
+                        exhausted = False
+                    selection = saved_selection
                 if searching is not None and searching.done():
-                    try:
-                        item = searching.result()
-                    except OSError as error:
-                        if error.errno not in DESCRIPTOR_ERRORS:
-                            raise
-                        queued = checked_candidates(run)
-                        descriptor_pressure = True
+                    if run.discovery_stop.is_set():
+                        run.discovery_stop.clear()
                     else:
-                        if item is None:
-                            exhausted = True
-                        elif item["id"] not in discovered:
-                            discovered.add(item["id"])
-                            ready.append(item)
+                        try:
+                            item = searching.result()
+                        except OSError as error:
+                            if error.errno not in DESCRIPTOR_ERRORS:
+                                raise
+                            queued = checked_candidates(run, selection=selection) if selection else checked_candidates(run)
+                            descriptor_pressure = True
+                        else:
+                            if item is None:
+                                exhausted = True
+                            elif item["id"] not in discovered:
+                                discovered.add(item["id"])
+                                ready.append(item)
                     searching = None
                 if descriptor_pressure:
                     descriptor_capacity = pause_for_descriptors(run, descriptor_capacity, len(active))
@@ -4403,6 +4460,16 @@ def run_workers(run):
                         continue
                     limits = control["choices"][choice]
                 capacity = min(descriptor_capacity, sum(slots for index, slots in enumerate(limits) if index not in failed))
+                waiting_for_range = configured and not limit and capacity and exhausted and not (ready or active)
+                if work_control:
+                    try:
+                        run.activity.work_selection(selection, waiting_for_range)
+                    except OSError as error:
+                        if error.errno not in DESCRIPTOR_ERRORS:
+                            raise
+                        descriptor_capacity = pause_for_descriptors(run, descriptor_capacity, len(active))
+                        continue
+                selection_options = {"selection": selection} if work_control else {}
                 while ready and len(active) < capacity and (not limit or attempted + len(active) < limit):
                     account = next((index for index in order if index not in failed and in_use[index] < limits[index]), None)
                     if account is None:
@@ -4410,8 +4477,10 @@ def run_workers(run):
                     order.remove(account)
                     order.append(account)
                     item = ready.popleft()
-                    active[pool.submit(tracked_attempt, run, item, profiles[account])] = account, item
+                    active[pool.submit(tracked_attempt, run, item, profiles[account], **selection_options)] = account, item
                     in_use[account] += 1
+                if waiting_for_range and not run.stop.wait(1):
+                    continue
                 if not active and ((limit and attempted >= limit) or (exhausted and not ready)):
                     break
                 if not active and not capacity:
@@ -4426,7 +4495,7 @@ def run_workers(run):
                 waiting = set(active)
                 if searching is not None:
                     waiting.add(searching)
-                done, _ = wait(waiting, timeout=1 if control else None, return_when=FIRST_COMPLETED)
+                done, _ = wait(waiting, timeout=1 if control or work_control else None, return_when=FIRST_COMPLETED)
                 done.discard(searching)
                 for task in done:
                     account, item = active.pop(task)
@@ -4440,8 +4509,10 @@ def run_workers(run):
                     except OSError as error:
                         if error.errno not in DESCRIPTOR_ERRORS:
                             raise
-                        if should_attempt(run, item["id"]):
+                        if should_attempt(run, item["id"]) and (selection is None or selection.allows(item["difficulty"])):
                             ready.appendleft(item)
+                        else:
+                            discovered.discard(item["id"])
                         descriptor_pressure = True
                 if descriptor_pressure:
                     descriptor_capacity = pause_for_descriptors(run, descriptor_capacity, len(active))
@@ -4562,11 +4633,10 @@ def options():
         action.add_argument("--repo", type=Path, default=Path.cwd(), help="Checkout de Open Math Agents con Lean preparado.")
     for action in (listing, run, send):
         action.add_argument("--max-dificultad", dest="max_difficulty", type=int, default=60,
-                            choices=range(1, CEILING + 1), metavar=f"1–{CEILING}")
-    prepare.add_argument("--max-dificultad", dest="max_difficulty", type=int, default=CEILING,
-                         choices=range(1, CEILING + 1), metavar=f"1–{CEILING}")
-    direct.add_argument("--max-dificultad", dest="max_difficulty", type=int, default=CEILING,
-                        choices=range(1, CEILING + 1), metavar=f"1–{CEILING}")
+                            choices=range(1, MAX_DIFFICULTY + 1), metavar=f"1–{MAX_DIFFICULTY}")
+    for action in (prepare, direct):
+        action.add_argument("--max-dificultad", dest="max_difficulty", type=int, default=MAX_DIFFICULTY,
+                            choices=range(1, MAX_DIFFICULTY + 1), metavar=f"1–{MAX_DIFFICULTY}")
     args = parser.parse_args()
     if args.action == "enviar-al-sitio" or getattr(args, "enviar_api", False):
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}", args.cuenta or ""):

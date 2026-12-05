@@ -4,6 +4,7 @@ const elements = Object.fromEntries([
   "connection", "session-info", "active-count", "capacity-note", "verified-count",
   "submitted-count", "skipped-count", "account-note", "active-items", "history-items",
   "account-controls", "account-agents", "account-choice", "account-apply", "account-message",
+  "work-controls", "work-minimum", "work-maximum", "work-prefer-proofs", "work-apply", "work-message",
   "search", "status-filter", "type-filter", "history-footer", "history-count", "more",
 ].map(id => [id, document.getElementById(id)]));
 
@@ -24,6 +25,9 @@ let accountSession = null;
 let accountOptions = "";
 let accountRequest = null;
 let accountEditing = false;
+let workSession = null;
+let workEditing = false;
+let workRequest = null;
 
 const accountLabels = {
   repartir: "Mitad por cuenta",
@@ -294,6 +298,72 @@ async function changeAccounts(event) {
   }
 }
 
+function renderWorkSelection(data) {
+  const selection = data.work_selection;
+  const session = data.running && selection ? data.started_at : null;
+  elements["work-controls"].hidden = session === null;
+  if (workSession !== session) {
+    workSession = session;
+    workEditing = false;
+    workRequest = null;
+    elements["work-maximum"].setCustomValidity("");
+    elements["work-message"].textContent = "";
+    disableWorkControls(false);
+  }
+  if (session !== null && !workEditing) {
+    elements["work-minimum"].value = selection.minimum;
+    elements["work-maximum"].value = selection.maximum;
+    elements["work-prefer-proofs"].checked = selection.prefer_proofs;
+  }
+}
+
+function disableWorkControls(disabled) {
+  for (const id of ["work-minimum", "work-maximum", "work-prefer-proofs", "work-apply"]) {
+    elements[id].disabled = disabled;
+  }
+}
+
+async function changeWorkSelection(event) {
+  event.preventDefault();
+  if (workSession === null || workRequest) return;
+  const maximum = elements["work-maximum"];
+  const request = {
+    session: workSession, minimum: elements["work-minimum"].valueAsNumber,
+    maximum: maximum.valueAsNumber, prefer_proofs: elements["work-prefer-proofs"].checked,
+  };
+  if (request.minimum > request.maximum) {
+    maximum.setCustomValidity("La dificultad máxima debe ser igual o mayor que la mínima.");
+    maximum.reportValidity();
+    return;
+  }
+  workRequest = request;
+  workEditing = true;
+  disableWorkControls(true);
+  const message = elements["work-message"];
+  message.textContent = "Guardando la selección…";
+  try {
+    const response = await fetch("/api/seleccion-tareas", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request), signal: AbortSignal.timeout(6000),
+    });
+    if (!response.ok) {
+      const result = await response.json().catch(() => ({}));
+      throw new Error(result.error || "El panel no pudo guardar la selección.");
+    }
+    if (workRequest === request) {
+      workEditing = false;
+      message.textContent = "Selección guardada para los próximos intentos.";
+    }
+  } catch (error) {
+    if (workRequest === request) message.textContent = error.message;
+  } finally {
+    if (workRequest === request) {
+      workRequest = null;
+      disableWorkControls(false);
+    }
+  }
+}
+
 function render(data) {
   const active = data.active;
   const solving = active.filter(item => !item.publishing);
@@ -312,6 +382,7 @@ function render(data) {
   elements["submitted-count"].textContent = data.history.filter(item => item.status === "enviado").length;
   elements["skipped-count"].textContent = data.history.filter(item => item.status === "omitido").length;
   renderAccounts(data, solving);
+  renderWorkSelection(data);
   renderActive(active, data.running, new Map(data.history.map(item => [item.id, item])));
   renderHistory();
 }
@@ -346,5 +417,10 @@ elements.more.addEventListener("click", () => {
 });
 elements["account-controls"].addEventListener("input", () => { accountEditing = true; });
 elements["account-controls"].addEventListener("submit", changeAccounts);
+elements["work-controls"].addEventListener("input", () => {
+  workEditing = true;
+  elements["work-maximum"].setCustomValidity("");
+});
+elements["work-controls"].addEventListener("submit", changeWorkSelection);
 window.setInterval(updateTimers, 1000);
 refresh();

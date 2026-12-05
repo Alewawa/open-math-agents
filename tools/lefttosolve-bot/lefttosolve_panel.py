@@ -1,5 +1,6 @@
 """Local monitor and controls for the bot."""
 from contextlib import contextmanager
+from dataclasses import asdict, dataclass
 import fcntl
 from functools import lru_cache
 import hashlib
@@ -13,6 +14,24 @@ from urllib.parse import parse_qs, urlsplit
 
 MIN_PANEL_AGENTS = 10
 MAX_PANEL_AGENTS = 100
+MAX_DIFFICULTY = 100
+
+
+@dataclass(frozen=True)
+class WorkSelection:
+    minimum: int
+    maximum: int
+    prefer_proofs: bool = False
+
+    def __post_init__(self):
+        if (type(self.minimum) is not int or type(self.maximum) is not int
+                or not 1 <= self.minimum <= self.maximum <= MAX_DIFFICULTY):
+            raise ValueError(f"Indica un rango válido entre 1 y {MAX_DIFFICULTY}. La mínima debe ser menor o igual que la máxima.")
+        if type(self.prefer_proofs) is not bool:
+            raise ValueError("Indica si quieres priorizar las pruebas.")
+
+    def allows(self, difficulty):
+        return type(difficulty) is int and self.minimum <= difficulty <= self.maximum
 
 
 class Activity:
@@ -38,12 +57,15 @@ class Activity:
         if getattr(args, "enfoque", False):
             self.data["focus"] = {"members": {}, "events": [], "ceiling": getattr(args, "max_difficulty", 60)}
             self.data["capacity"] = 1
-        elif getattr(args, "action", None) == "ejecutar" and getattr(args, "reservar_al_verificar", False):
-            control = account_control(args)
-            self.data["account_control"] = control
-            choice, agents = selected_accounts(self.folder, control)
-            control.update(choice=choice, agents=agents, choices=account_distributions(self.data["accounts"], agents))
-            self.data["capacity"] = agents
+        elif getattr(args, "action", None) == "ejecutar":
+            selection = selected_work(self.folder) or WorkSelection(1, args.max_difficulty)
+            self.data["work_selection"] = asdict(selection)
+            if getattr(args, "reservar_al_verificar", False):
+                control = account_control(args)
+                self.data["account_control"] = control
+                choice, agents = selected_accounts(self.folder, control)
+                control.update(choice=choice, agents=agents, choices=account_distributions(self.data["accounts"], agents))
+                self.data["capacity"] = agents
         self.save()
         try:
             yield
@@ -132,6 +154,20 @@ class Activity:
             if focus is not None:
                 focus.update(changes)
                 self.save()
+
+    def work_selection(self, selection, waiting):
+        status = "Sin objetivos en el rango elegido · esperando cambios" if waiting else "Bot en marcha"
+        changes = {"work_selection": asdict(selection), "status": status}
+        with self.lock:
+            if all(self.data.get(key) == value for key, value in changes.items()):
+                return
+            previous = {key: self.data[key] for key in changes}
+            self.data.update(changes)
+            try:
+                self.save()
+            except OSError:
+                self.data.update(previous)
+                raise
 
     def focus_member(self, name, phase, **details):
         with self.lock:
@@ -229,6 +265,31 @@ def save_account_selection(folder, data):
         temporary.write_text(json.dumps({"profile_key": control["profile_key"], **selection}) + "\n", encoding="utf-8")
         temporary.replace(path)
         return selection
+
+
+def selected_work(folder):
+    try:
+        return WorkSelection(**read_state(folder / "seleccion-tareas.json"))
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def save_work_selection(folder, data):
+    if set(data) != {"session", "minimum", "maximum", "prefer_proofs"}:
+        raise ValueError("Indica el rango de dificultad y la prioridad de pruebas.")
+    selection = WorkSelection(data["minimum"], data["maximum"], data["prefer_proofs"])
+    with (folder / "seleccion-tareas.lock").open("a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        activity = read_state(folder / "activity.json")
+        if ("work_selection" not in activity or not activity.get("running") or not bot_has_lock(folder / "lock")
+                or data["session"] != activity.get("started_at")):
+            raise RuntimeError("La sesión cambió. Abre el monitor del bot actualizado y vuelve a elegir.")
+        path = folder / "seleccion-tareas.json"
+        temporary = path.with_suffix(".tmp")
+        saved = asdict(selection)
+        temporary.write_text(json.dumps(saved) + "\n", encoding="utf-8")
+        temporary.replace(path)
+        return saved
 
 
 def focus_selection(folder):
@@ -402,7 +463,8 @@ def handler_for(folder, *, focus=False, search_problems=None, validate_problem_i
                 self.send_error(404)
 
         def do_POST(self):
-            if self.path not in ("/api/enfoque/seleccion", "/api/cuentas-codex"):
+            controls = {"/api/cuentas-codex": save_account_selection, "/api/seleccion-tareas": save_work_selection}
+            if self.path != "/api/enfoque/seleccion" and self.path not in controls:
                 self.send_error(501, "Operación POST no disponible")
                 return
             origin = self.headers.get("Origin")
@@ -423,15 +485,15 @@ def handler_for(folder, *, focus=False, search_problems=None, validate_problem_i
             except (OSError, ValueError):
                 self.send_json(400, {"error": "La solicitud de selección no es válida."})
                 return
-            if self.path == "/api/cuentas-codex":
+            if save_control := controls.get(self.path):
                 try:
-                    selection = save_account_selection(folder, data)
+                    selection = save_control(folder, data)
                 except RuntimeError as error:
                     self.send_json(409, {"error": str(error)})
                 except ValueError as error:
                     self.send_json(400, {"error": str(error)})
                 except OSError:
-                    self.send_json(503, {"error": "No se pudo guardar la selección de cuentas."})
+                    self.send_json(503, {"error": "No se pudo guardar la configuración."})
                 else:
                     self.send_json(200, selection)
                 return
